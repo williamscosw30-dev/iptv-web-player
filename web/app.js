@@ -1,6 +1,15 @@
 let session = { server: 'srv1', dns: '', username: '', password: '', info: {} };
 let homeType = 'vod', homeItems = [], liveChannels = [], dramaItems = [], hls = null, heroIdx = 0;
 let selectedHomeCategoryId = null, heroSlides = [], heroPointerStart = null, heroPaused = false;
+const savedAccountsStorageKey = 'iptv_saved_accounts';
+let savedAccounts = [];
+
+class LoginValidationError extends Error {
+    constructor(code) {
+        super(code);
+        this.code = code;
+    }
+}
 
 const tabCache = {
     vodCategories: null,
@@ -28,7 +37,12 @@ const platformBrands = [
 ];
 
 window.addEventListener('DOMContentLoaded', () => {
-    const s = JSON.parse(localStorage.getItem('iptv_creds') || 'null');
+    let s = null;
+    try {
+        s = JSON.parse(localStorage.getItem('iptv_creds') || 'null');
+    } catch {
+        localStorage.removeItem('iptv_creds');
+    }
     const savedServer = localStorage.getItem('iptv_server') || s?.server;
     if (savedServer && document.querySelector(`#server option[value="${CSS.escape(savedServer)}"]`)) {
         document.getElementById('server').value = savedServer;
@@ -37,8 +51,153 @@ window.addEventListener('DOMContentLoaded', () => {
         document.getElementById('username').value = s.username || '';
         document.getElementById('password').value = s.password || '';
     }
+    savedAccounts = loadSavedAccounts();
+    renderSavedAccounts();
     initWebSettings();
 });
+
+function loadSavedAccounts() {
+    try {
+        const accounts = JSON.parse(localStorage.getItem(savedAccountsStorageKey) || '[]');
+        return Array.isArray(accounts) ? accounts.filter(account =>
+            account && typeof account.server === 'string'
+            && typeof account.username === 'string' && account.username.trim()
+            && typeof account.password === 'string'
+        ) : [];
+    } catch {
+        return [];
+    }
+}
+
+function persistSavedAccounts() {
+    localStorage.setItem(savedAccountsStorageKey, JSON.stringify(savedAccounts));
+}
+
+function renderSavedAccounts() {
+    const list = document.getElementById('saved-accounts-list');
+    if (!list) return;
+    list.replaceChildren();
+    savedAccounts.forEach((account) => {
+        const card = document.createElement('div');
+        card.className = 'flex min-w-0 shrink-0 items-center rounded-xl border border-zinc-700 bg-[#1e1e1e] transition-colors hover:border-[#ff5500]';
+
+        const select = document.createElement('button');
+        select.type = 'button';
+        select.className = 'min-w-0 px-3 py-2 text-left';
+        select.setAttribute('aria-label', `Iniciar sesión como ${account.username}`);
+        const user = document.createElement('span');
+        user.className = 'block max-w-40 truncate text-xs font-bold text-white';
+        user.textContent = account.username;
+        const server = document.createElement('span');
+        server.className = 'block max-w-40 truncate text-[10px] text-zinc-400';
+        server.textContent = document.querySelector(`#server option[value="${CSS.escape(account.server)}"]`)?.textContent || account.server;
+        select.append(user, server);
+        select.addEventListener('click', () => {
+            document.getElementById('server').value = account.server;
+            localStorage.setItem('iptv_server', account.server);
+            document.getElementById('username').value = account.username;
+            document.getElementById('password').value = account.password;
+            document.getElementById('login-form').requestSubmit();
+        });
+
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'px-3 py-3 text-zinc-400 transition-colors hover:text-red-400';
+        remove.setAttribute('aria-label', `Eliminar cuenta ${account.username}`);
+        remove.innerHTML = '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
+        remove.addEventListener('click', () => {
+            savedAccounts = savedAccounts.filter(item =>
+                item.server !== account.server || item.username !== account.username
+            );
+            persistSavedAccounts();
+            renderSavedAccounts();
+        });
+
+        card.append(select, remove);
+        list.append(card);
+    });
+
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'shrink-0 rounded-xl border border-dashed border-zinc-700 px-3 py-2 text-xs font-bold text-zinc-300 transition-colors hover:border-[#ff5500] hover:text-white';
+    add.textContent = '+ Agregar cuenta';
+    add.addEventListener('click', () => {
+        document.getElementById('username').value = '';
+        document.getElementById('password').value = '';
+        document.getElementById('username').focus();
+    });
+    list.append(add);
+}
+
+function parseXtreamExpirationMillis(raw) {
+    if (raw == null) return null;
+    const value = String(raw).trim();
+    if (!value || value.toLowerCase() === 'null') return null;
+    if (/^-?\d+$/.test(value)) {
+        const seconds = Number(value);
+        if (!Number.isSafeInteger(seconds)) throw new LoginValidationError('invalid');
+        if (seconds === 0) return null;
+        const milliseconds = seconds * 1000;
+        if (!Number.isSafeInteger(milliseconds) || !Number.isFinite(new Date(milliseconds).getTime())) {
+            throw new LoginValidationError('invalid');
+        }
+        return milliseconds;
+    }
+
+    const slashDate = value.match(/^(\d{2})\/(\d{2})\/(\d{4})(?: (\d{2}):(\d{2}))?$/)
+        || value.match(/^(\d{2})-(\d{2})-(\d{4}) (\d{2}):(\d{2})$/);
+    if (slashDate) {
+        const [, day, month, year, hour = '00', minute = '00'] = slashDate;
+        const date = new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute));
+        if (date.getFullYear() !== Number(year) || date.getMonth() !== Number(month) - 1
+            || date.getDate() !== Number(day) || date.getHours() !== Number(hour)
+            || date.getMinutes() !== Number(minute)) throw new LoginValidationError('invalid');
+        return date.getTime();
+    }
+
+    const isoDate = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})?)?$/);
+    if (isoDate) {
+        const date = new Date(0);
+        date.setUTCFullYear(Number(isoDate[1]), Number(isoDate[2]) - 1, Number(isoDate[3]));
+        if (date.getUTCFullYear() !== Number(isoDate[1])
+            || date.getUTCMonth() !== Number(isoDate[2]) - 1
+            || date.getUTCDate() !== Number(isoDate[3])) throw new LoginValidationError('invalid');
+        const timestamp = Date.parse(value);
+        if (Number.isFinite(timestamp)) return timestamp;
+    }
+    throw new LoginValidationError('invalid');
+}
+
+function validateLoginInfo(data) {
+    if (data?.error) throw new LoginValidationError('server');
+    const info = data?.user_info;
+    if (!info || typeof info !== 'object' || Array.isArray(info)) throw new LoginValidationError('invalid');
+    if (Number(info.auth) !== 1) throw new LoginValidationError('credentials');
+    if (typeof info.status !== 'string' || info.status.trim().toLowerCase() !== 'active') {
+        throw new LoginValidationError('inactive');
+    }
+    const expirationMillis = parseXtreamExpirationMillis(info.exp_date);
+    if (expirationMillis != null && expirationMillis < Date.now()) throw new LoginValidationError('expired');
+    if (typeof data.stream_base !== 'string' || !data.stream_base.trim()) throw new LoginValidationError('invalid');
+    return { info, expirationMillis };
+}
+
+function friendlyLoginError(error) {
+    if (error instanceof LoginValidationError) {
+        switch (error.code) {
+            case 'credentials': return 'Usuario o contraseña incorrectos. Revisa tus datos e intenta nuevamente.';
+            case 'expired': return 'Tu cuenta venció. Renueva tu suscripción para continuar.';
+            case 'inactive': return 'La cuenta no está activa. Revisa el estado de tu suscripción con tu proveedor.';
+            case 'invalid': return 'No se pudieron validar los datos de la cuenta. Revisa la información e inténtalo nuevamente.';
+            case 'offline': return 'Sin conexión a internet. Verifica tu conexión e intenta de nuevo.';
+            case 'server': return 'No fue posible conectar con el servidor. Intenta más tarde.';
+        }
+    }
+    if (!navigator.onLine || error instanceof TypeError) {
+        return 'Sin conexión a internet. Verifica tu conexión e intenta de nuevo.';
+    }
+    return 'No fue posible validar o sincronizar tu cuenta. Intenta más tarde.';
+}
 
 document.getElementById('server').addEventListener('change', (event) => {
     localStorage.setItem('iptv_server', event.target.value);
@@ -59,7 +218,10 @@ async function callApi(params = {}) {
     if (apiResponseCache.has(cacheKey)) return apiResponseCache.get(cacheKey);
     const r = await fetch('api.php', { method: 'POST', body: fd });
     const data = await r.json();
-    apiResponseCache.set(cacheKey, data);
+    if (r.ok && !data?.error
+        && !(Object.keys(params).length === 0 && data?.user_info && Number(data.user_info.auth) !== 1)) {
+        apiResponseCache.set(cacheKey, data);
+    }
     return data;
 }
 
@@ -91,42 +253,57 @@ document.getElementById('login-form').onsubmit = async (e) => {
     session.username = document.getElementById('username').value.trim();
     session.password = document.getElementById('password').value.trim();
     try {
+        if (!navigator.onLine) throw new LoginValidationError('offline');
         const data = await callApi();
-        if (data.user_info && data.user_info.auth == 1) {
-            session.dns = data.stream_base; session.info = data.user_info;
-            const syncScreen = document.getElementById('sync-screen');
-            syncScreen.classList.remove('hidden');
-            syncScreen.classList.add('flex');
-            const syncSteps = [
-                { label: 'Descargando categorías...', actions: ['get_vod_categories', 'get_series_categories', 'get_live_categories'] },
-                { label: 'Descargando películas...', actions: ['get_vod_streams'] },
-                { label: 'Descargando series...', actions: ['get_series'] },
-                { label: 'Descargando canales en vivo...', actions: ['get_live_streams'] },
-            ];
-            for (const [index, step] of syncSteps.entries()) {
-                document.getElementById('sync-message').textContent = step.label;
-                document.getElementById('sync-progress').style.width = `${8 + ((index + 1) * 23)}%`;
-                for (const action of step.actions) {
-                    await drainApi({ action });
-                }
+        const { info } = validateLoginInfo(data);
+        session.dns = data.stream_base;
+        session.info = info;
+        const syncScreen = document.getElementById('sync-screen');
+        syncScreen.classList.remove('hidden');
+        syncScreen.classList.add('flex');
+        const syncSteps = [
+            { label: 'Descargando categorías...', actions: ['get_vod_categories', 'get_series_categories', 'get_live_categories'] },
+            { label: 'Descargando películas...', actions: ['get_vod_streams'] },
+            { label: 'Descargando series...', actions: ['get_series'] },
+            { label: 'Descargando canales en vivo...', actions: ['get_live_streams'] },
+        ];
+        for (const [index, step] of syncSteps.entries()) {
+            document.getElementById('sync-message').textContent = step.label;
+            document.getElementById('sync-progress').style.width = `${8 + ((index + 1) * 23)}%`;
+            for (const action of step.actions) {
+                await drainApi({ action });
             }
-            if (document.getElementById('remember-me').checked) {
-                localStorage.setItem('iptv_creds', JSON.stringify({
-                    username: session.username,
-                    password: session.password,
-                    server: session.server,
-                }));
-            }
-            fillAccountCard();
-            showAccountStatus();
-            document.getElementById('login-screen').classList.add('hidden');
-            document.getElementById('app-screen').classList.remove('hidden');
-            syncScreen.classList.add('hidden');
-            syncScreen.classList.remove('flex');
-            switchHomeSub('vod');
-        } else throw new Error(data.error || 'Usuario o contraseña incorrectos');
+        }
+        const account = {
+            server: session.server,
+            username: session.username,
+            password: session.password,
+            expDateMillis: parseXtreamExpirationMillis(info.exp_date),
+        };
+        savedAccounts = savedAccounts.filter(item =>
+            item.server !== account.server || item.username !== account.username
+        );
+        savedAccounts.push(account);
+        persistSavedAccounts();
+        renderSavedAccounts();
+        if (document.getElementById('remember-me').checked) {
+            localStorage.setItem('iptv_creds', JSON.stringify({
+                username: session.username,
+                password: session.password,
+                server: session.server,
+            }));
+        } else {
+            localStorage.removeItem('iptv_creds');
+        }
+        fillAccountCard();
+        showAccountStatus();
+        document.getElementById('login-screen').classList.add('hidden');
+        document.getElementById('app-screen').classList.remove('hidden');
+        syncScreen.classList.add('hidden');
+        syncScreen.classList.remove('flex');
+        switchHomeSub('vod');
     } catch (ex) {
-        err.textContent = ex.message; err.classList.remove('hidden');
+        err.textContent = friendlyLoginError(ex); err.classList.remove('hidden');
         const syncScreen = document.getElementById('sync-screen');
         syncScreen.classList.add('hidden');
         syncScreen.classList.remove('flex');
@@ -136,8 +313,8 @@ document.getElementById('login-form').onsubmit = async (e) => {
 function showAccountStatus() {
     const info = session.info;
     const modal = document.getElementById('account-modal');
-    const expSeconds = Number(info.exp_date);
-    const expiresAt = expSeconds > 0 ? new Date(expSeconds * 1000) : null;
+    const expirationMillis = parseXtreamExpirationMillis(info.exp_date);
+    const expiresAt = expirationMillis == null ? null : new Date(expirationMillis);
     const sameLocalDay = expiresAt && expiresAt.getFullYear() === new Date().getFullYear()
         && expiresAt.getMonth() === new Date().getMonth()
         && expiresAt.getDate() === new Date().getDate();
@@ -178,8 +355,9 @@ function fillAccountCard() {
     document.getElementById('set-username').textContent = i.username;
     document.getElementById('set-status').textContent = String(i.is_trial) === '1' ? 'CUENTA DEMO' : 'ACTIVA';
     document.getElementById('set-cons').textContent = `${i.active_cons || 0}/${i.max_connections || 1}`;
-    if (i.exp_date) {
-        const expMs = i.exp_date * 1000;
+    const expirationMillis = parseXtreamExpirationMillis(i.exp_date);
+    if (expirationMillis != null) {
+        const expMs = expirationMillis;
         document.getElementById('set-exp').textContent = new Intl.DateTimeFormat('es', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(expMs));
         const remaining = Math.max(0, Math.ceil((expMs - Date.now()) / 86400000));
         document.getElementById('set-days').textContent = remaining === 0 ? 'HOY' : remaining;
