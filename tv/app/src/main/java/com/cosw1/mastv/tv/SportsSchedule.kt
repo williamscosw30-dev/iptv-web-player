@@ -14,6 +14,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -66,6 +67,7 @@ import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -77,13 +79,15 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val SPORTS_REMINDERS_KEY = "sports_reminders"
 private const val SPORTS_NOTIFICATION_CHANNEL = "sports_events"
 
 private data class ScheduledSportEvent(
     val id: String,
-    val channel: StreamItem,
+    val channel: StreamItem?,
     val title: String,
     val league: String,
     val startUtc: Long,
@@ -150,13 +154,13 @@ private fun scheduleReminder(context: Context, event: ScheduledSportEvent) {
     alarm.setAndAllowWhileIdle(
         AlarmManager.RTC_WAKEUP,
         event.startUtc,
-        reminderIntent(context, event.id, event.title, event.channel.name),
+        reminderIntent(context, event.id, event.title, event.channel?.name ?: event.league),
     )
 }
 
 private fun cancelReminder(context: Context, event: ScheduledSportEvent) {
     val alarm = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-    alarm.cancel(reminderIntent(context, event.id, event.title, event.channel.name))
+    alarm.cancel(reminderIntent(context, event.id, event.title, event.channel?.name ?: event.league))
 }
 
 private fun queryValue(value: String): String =
@@ -202,14 +206,18 @@ private suspend fun fetchChannelEvents(
     category: String,
     apiCache: SessionApiCache,
 ): List<ScheduledSportEvent> {
-    val simple = runCatching {
+    val simple = try {
         JSONObject(
             apiCache.fetch(
                 "$dns/player_api.php?$credentials&action=get_simple_data_table&stream_id=${queryValue(channel.id)}",
                 5000,
             ),
         )
-    }.getOrNull()
+    } catch (exception: CancellationException) {
+        throw exception
+    } catch (_: Exception) {
+        null
+    }
     val simpleListings = simple?.optJSONArray("epg_listings")
         ?: simple?.optJSONArray("epg_listings_data")
     if (simpleListings != null && simpleListings.length() > 0) {
@@ -222,6 +230,78 @@ private suspend fun fetchChannelEvents(
         ),
     )
     return parseEvents(channel, category, short)
+}
+
+private suspend fun fetchEspnEvents(channels: List<StreamItem>): List<ScheduledSportEvent> {
+    val leagues = listOf(
+        "soccer/eng.1", "soccer/esp.1", "soccer/ita.1", "soccer/ger.1",
+        "soccer/fra.1", "soccer/uefa.champions", "soccer/uefa.europa", "soccer/usa.1",
+        "basketball/nba", "football/nfl", "hockey/nhl", "baseball/mlb",
+    )
+    val date = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+    val failedRequests = AtomicInteger()
+    val events = coroutineScope {
+        leagues.map { leaguePath ->
+            async {
+                try {
+                    val payload = JSONObject(
+                        fetchText(
+                            "https://site.api.espn.com/apis/site/v2/sports/$leaguePath/scoreboard?dates=$date",
+                            10_000,
+                        ),
+                    )
+                    val league = payload.optJSONArray("leagues")?.optJSONObject(0)
+                        ?.optString("name")?.takeIf(String::isNotBlank)
+                        ?: leaguePath.substringAfter('/')
+                    val channel = channels.firstOrNull { it.name.contains(league, ignoreCase = true) }
+                    val items = payload.optJSONArray("events") ?: return@async emptyList()
+                    (0 until items.length()).mapNotNull { index ->
+                        val item = items.optJSONObject(index) ?: return@mapNotNull null
+                        val start = listOf(
+                            "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+                            "yyyy-MM-dd'T'HH:mm:ssX",
+                            "yyyy-MM-dd'T'HH:mmX",
+                        )
+                            .firstNotNullOfOrNull { pattern ->
+                                runCatching {
+                                    SimpleDateFormat(pattern, Locale.US)
+                                        .apply { timeZone = TimeZone.getTimeZone("UTC"); isLenient = false }
+                                        .parse(item.optString("date"))?.time
+                                }.getOrNull()
+                            }
+                            ?: return@mapNotNull null
+                        val competition = item.optJSONArray("competitions")?.optJSONObject(0)
+                        val competitors = competition?.optJSONArray("competitors")
+                        val names = (0 until (competitors?.length() ?: 0)).mapNotNull { teamIndex ->
+                            competitors?.optJSONObject(teamIndex)?.optJSONObject("team")
+                                ?.optString("displayName")?.takeIf(String::isNotBlank)
+                        }
+                        val title = if (names.size >= 2) "${names[0]} vs ${names[1]}" else {
+                            item.optString("name").takeIf(String::isNotBlank) ?: return@mapNotNull null
+                        }
+                        ScheduledSportEvent(
+                            id = "espn:${item.optString("id")}",
+                            channel = channel,
+                            title = title,
+                            league = league,
+                            startUtc = start,
+                            endUtc = null,
+                        )
+                    }
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: Exception) {
+                    failedRequests.incrementAndGet()
+                    Log.w("SportsSchedule", "ESPN schedule request failed for $leaguePath: ${exception.javaClass.simpleName}")
+                    emptyList()
+                }
+            }
+        }.awaitAll().flatten()
+    }
+    if (events.isEmpty() && failedRequests.get() == leagues.size) {
+        throw IllegalStateException("La fuente ESPN no está disponible")
+    }
+    return events.distinctBy(ScheduledSportEvent::id)
 }
 
 private fun dateKey(time: Long): Pair<Int, Int> =
@@ -272,75 +352,94 @@ fun SportsScreen(
         try {
             val credentials = "username=${queryValue(user)}&password=${queryValue(pass)}"
             val sportsRegex = Regex("deportes|eventos|espn|fox\\s*sports|d\\s*sports|ufc|nba|nfl", RegexOption.IGNORE_CASE)
-            val channelsByCategory = withTimeout(5000) {
-                val categoriesJson = JSONArray(apiCache.fetch("$dns/player_api.php?$credentials&action=get_live_categories", 5000))
-                val categories = (0 until categoriesJson.length()).mapNotNull { index ->
-                    val category = categoriesJson.optJSONObject(index) ?: return@mapNotNull null
-                    CategoryItem(category.optString("category_id"), category.optString("category_name"))
-                }
-                val sportsCategories = categories.filter { sportsRegex.containsMatchIn(it.name) }
-                val cachedChannels = categories.filterNot { sportsRegex.containsMatchIn(it.name) }.mapNotNull { category ->
-                    val url = "$dns/player_api.php?$credentials&action=get_live_streams&category_id=${queryValue(category.id)}"
-                    val cached = apiCache.cached(url) ?: return@mapNotNull null
-                    val array = JSONArray(cached)
-                    val matches = (0 until array.length()).mapNotNull { index ->
-                        val item = array.optJSONObject(index) ?: return@mapNotNull null
-                        val name = item.optString("name")
-                        if (!sportsRegex.containsMatchIn(name)) return@mapNotNull null
-                        StreamItem(item.optString("stream_id"), name, item.optString("stream_icon"), categoryId = category.id)
+            val channelsByCategory = try {
+                withTimeout(15_000) {
+                    val categoriesJson = JSONArray(apiCache.fetch("$dns/player_api.php?$credentials&action=get_live_categories", 12_000))
+                    val categories = (0 until categoriesJson.length()).mapNotNull { index ->
+                        val category = categoriesJson.optJSONObject(index) ?: return@mapNotNull null
+                        CategoryItem(category.optString("category_id"), category.optString("category_name"))
                     }
-                    if (matches.isEmpty()) null else category to matches
-                }
-                coroutineScope {
-                    cachedChannels + sportsCategories.map { category ->
-                        async {
-                            val url = "$dns/player_api.php?$credentials&action=get_live_streams&category_id=${queryValue(category.id)}"
-                            val channelJson = JSONArray(apiCache.fetch(url, 5000))
-                            category to (0 until channelJson.length()).mapNotNull { index ->
-                                val item = channelJson.optJSONObject(index) ?: return@mapNotNull null
-                                val name = item.optString("name")
-                                if (!sportsRegex.containsMatchIn(name) && !sportsRegex.containsMatchIn(category.name)) {
-                                    return@mapNotNull null
-                                }
-                                StreamItem(
-                                    id = item.optString("stream_id"),
-                                    name = name,
-                                    icon = item.optString("stream_icon"),
-                                    categoryId = category.id,
-                                )
-                            }
+                    val sportsCategories = categories.filter { sportsRegex.containsMatchIn(it.name) }
+                    val cachedChannels = categories.filterNot { sportsRegex.containsMatchIn(it.name) }.mapNotNull { category ->
+                        val url = "$dns/player_api.php?$credentials&action=get_live_streams&category_id=${queryValue(category.id)}"
+                        val cached = apiCache.cached(url) ?: return@mapNotNull null
+                        val array = JSONArray(cached)
+                        val matches = (0 until array.length()).mapNotNull { index ->
+                            val item = array.optJSONObject(index) ?: return@mapNotNull null
+                            val name = item.optString("name")
+                            if (!sportsRegex.containsMatchIn(name)) return@mapNotNull null
+                            StreamItem(item.optString("stream_id"), name, item.optString("stream_icon"), categoryId = category.id)
                         }
-                    }.awaitAll()
+                        if (matches.isEmpty()) null else category to matches
+                    }
+                    coroutineScope {
+                        cachedChannels + sportsCategories.map { category ->
+                            async {
+                                val url = "$dns/player_api.php?$credentials&action=get_live_streams&category_id=${queryValue(category.id)}"
+                                val channelJson = JSONArray(apiCache.fetch(url, 12_000))
+                                category to (0 until channelJson.length()).mapNotNull { index ->
+                                    val item = channelJson.optJSONObject(index) ?: return@mapNotNull null
+                                    val name = item.optString("name")
+                                    if (!sportsRegex.containsMatchIn(name) && !sportsRegex.containsMatchIn(category.name)) {
+                                        return@mapNotNull null
+                                    }
+                                    StreamItem(
+                                        id = item.optString("stream_id"),
+                                        name = name,
+                                        icon = item.optString("stream_icon"),
+                                        categoryId = category.id,
+                                    )
+                                }
+                            }
+                        }.awaitAll()
+                    }
                 }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                Log.w("SportsSchedule", "Xtream sports channel lookup failed: ${exception.javaClass.simpleName}")
+                emptyList()
             }
             sportsChannels = channelsByCategory.flatMap { it.second }.distinctBy(StreamItem::id).take(30)
-            loading = false
-            if (sportsChannels.isEmpty()) {
-                error = "No se encontraron canales deportivos en los datos de sesión."
-                return@LaunchedEffect
-            }
-            val fetched = withTimeoutOrNull(5000) {
+            val fetched = withTimeoutOrNull(15_000) {
                 coroutineScope {
-                    channelsByCategory.flatMap { (category, channels) ->
-                        channels.chunked(6).flatMap { batch ->
-                            batch.map { channel ->
-                                async {
-                                    runCatching {
-                                        fetchChannelEvents(dns, credentials, channel, category.name, apiCache)
-                                    }.getOrElse {
-                                        emptyList()
+                    channelsByCategory.flatMap { (category, categoryChannels) ->
+                        categoryChannels.filter { channel -> sportsChannels.any { it.id == channel.id } }
+                            .chunked(6).flatMap { batch ->
+                                batch.map { channel ->
+                                    async {
+                                        try {
+                                            fetchChannelEvents(dns, credentials, channel, category.name, apiCache)
+                                        } catch (exception: CancellationException) {
+                                            throw exception
+                                        } catch (exception: Exception) {
+                                            Log.w("SportsSchedule", "Xtream EPG lookup failed for ${channel.name}: ${exception.javaClass.simpleName}")
+                                            emptyList()
+                                        }
                                     }
-                                }
-                            }.awaitAll()
-                        }
+                                }.awaitAll().flatten()
+                            }
                     }
                 }
             }.orEmpty()
-            val orderedEvents = fetched.flatten().sortedBy(ScheduledSportEvent::startUtc)
+            var orderedEvents = fetched
+            if (orderedEvents.isEmpty()) {
+                orderedEvents = try {
+                    withTimeout(15_000) { fetchEspnEvents(sportsChannels) }
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: Exception) {
+                    Log.e("SportsSchedule", "Xtream EPG and ESPN schedule lookup failed: ${exception.javaClass.simpleName}")
+                    error = "No se pudo cargar la programación deportiva desde Xtream ni ESPN."
+                    emptyList()
+                }
+            }
+            orderedEvents = orderedEvents.sortedBy(ScheduledSportEvent::startUtc)
             events = orderedEvents
             val savedReminders = reminderPrefs.getStringSet(SPORTS_REMINDERS_KEY, emptySet()).orEmpty()
             orderedEvents.filter { it.id in savedReminders }.forEach { scheduleReminder(context, it) }
         } catch (exception: Exception) {
+            if (exception is CancellationException) throw exception
             error = exception.message ?: "No se pudo cargar la programación deportiva"
         } finally {
             loading = false
@@ -416,8 +515,8 @@ fun SportsScreen(
             val match = selectedMatch!!
             val channels = events.filter {
                 it.title == match.title && kotlin.math.abs(it.startUtc - match.startUtc) < 60 * 60 * 1000
-            }.map(ScheduledSportEvent::channel).distinctBy(StreamItem::id)
-            val channelsToShow = if (channels.isEmpty()) listOf(match.channel) else channels
+            }.mapNotNull(ScheduledSportEvent::channel).distinctBy(StreamItem::id)
+            val channelsToShow = if (channels.isEmpty()) listOfNotNull(match.channel) else channels
             SportMatchDetail(
                 match,
                 channelsToShow,
@@ -493,7 +592,7 @@ fun SportsScreen(
                                 onRemindersChanged = { reminders = it },
                                 onOpenDetail = { selectedMatch = event },
                             ) {
-                                onSelectMatch(event.channel)
+                                event.channel?.let(onSelectMatch)
                             }
                         }
                     }
@@ -513,7 +612,7 @@ fun SportsScreen(
                         onRemindersChanged = { reminders = it },
                         onOpenDetail = { selectedMatch = event },
                     ) {
-                        onSelectMatch(event.channel)
+                        event.channel?.let(onSelectMatch)
                     }
                 }
             }
@@ -576,8 +675,8 @@ private fun SportEventRow(
                         Text(first.take(2).uppercase(Locale.ROOT), color = Color.LightGray, fontSize = 8.sp, fontWeight = FontWeight.Black)
                     }
                     Spacer(Modifier.width(5.dp))
-                } else if (event.channel.icon.isNotBlank()) {
-                    AsyncImage(model = event.channel.icon, contentDescription = null, modifier = Modifier.size(26.dp).clip(CircleShape))
+                } else if (!event.channel?.icon.isNullOrBlank()) {
+                    AsyncImage(model = event.channel?.icon, contentDescription = null, modifier = Modifier.size(26.dp).clip(CircleShape))
                     Spacer(Modifier.width(5.dp))
                 }
                 Text(
@@ -589,7 +688,7 @@ private fun SportEventRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Text("${event.league} · ${event.channel.name}", color = Color.Gray, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("${event.league} · ${event.channel?.name ?: "ESPN"}", color = Color.Gray, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         IconButton(
             onClick = {
@@ -669,15 +768,19 @@ private fun SportMatchDetail(
             Text(timeFormat.format(Date(event.startUtc)), color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
         }
         Text("CANALES DISPONIBLES", color = Color.Gray, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(channels, key = StreamItem::id) { channel ->
-                Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(OrangeMain)
-                        .clickable { onPlay(channel) }.padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(channel.name.uppercase(Locale.ROOT), color = Color.White, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
-                    Icon(Icons.Default.PlayArrow, contentDescription = "Reproducir ${channel.name}", tint = Color.White)
+        if (channels.isEmpty()) {
+            Text("No hay un canal deportivo asociado a este evento.", color = Color.Gray, fontSize = 11.sp)
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(channels, key = StreamItem::id) { channel ->
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(OrangeMain)
+                            .clickable { onPlay(channel) }.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(channel.name.uppercase(Locale.ROOT), color = Color.White, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
+                        Icon(Icons.Default.PlayArrow, contentDescription = "Reproducir ${channel.name}", tint = Color.White)
+                    }
                 }
             }
         }
