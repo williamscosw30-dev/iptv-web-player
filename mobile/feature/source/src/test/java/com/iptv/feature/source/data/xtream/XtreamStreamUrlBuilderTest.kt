@@ -19,10 +19,10 @@ class XtreamStreamUrlBuilderTest {
     }
 
     @Test
-    fun `uses live ts fallback`() {
+    fun `uses live hls fallback`() {
         val url = XtreamStreamUrlBuilder.live("http://provider.test:8080", "u", "p", 7, null)
 
-        assertEquals("http://provider.test:8080/live/u/p/7.ts", url)
+        assertEquals("http://provider.test:8080/live/u/p/7.m3u8", url)
     }
 
     @Test

@@ -83,7 +83,9 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.TrackSelectionDialogBuilder
@@ -506,11 +508,29 @@ fun MastvMobileApp() {
     var livePlaybackError by remember { mutableStateOf<String?>(null) }
     val apiCache = remember { SessionApiCache() }
 
-    val exoPlayer = remember {
-        val ds = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android) MASTV/1.0")
+    val liveHttpDataSourceFactory = remember {
+        DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
-        ExoPlayer.Builder(ctx).setMediaSourceFactory(DefaultMediaSourceFactory(ds)).build().apply { playWhenReady = true }
+            .setUserAgent("IPTVSmartersPlayer")
+            .setConnectTimeoutMs(15000)
+            .setReadTimeoutMs(15000)
+    }
+    val exoPlayer = remember {
+        ExoPlayer.Builder(ctx)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(liveHttpDataSourceFactory))
+            .build()
+            .apply { playWhenReady = true }
+    }
+    fun prepareLiveSource(url: String, mimeType: String) {
+        val mediaItem = MediaItem.Builder().setUri(url).setMimeType(mimeType).build()
+        val mediaSource = if (mimeType == MimeTypes.APPLICATION_M3U8) {
+            HlsMediaSource.Factory(liveHttpDataSourceFactory).createMediaSource(mediaItem)
+        } else {
+            ProgressiveMediaSource.Factory(liveHttpDataSourceFactory).createMediaSource(mediaItem)
+        }
+        exoPlayer.setMediaSource(mediaSource)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
     }
     DisposableEffect(Unit) { onDispose { exoPlayer.release() } }
     DisposableEffect(exoPlayer) {
@@ -529,24 +549,22 @@ fun MastvMobileApp() {
 
             override fun onPlayerError(error: PlaybackException) {
                 val url = activeLiveUrl ?: return
-                val isFormatError = error.errorCode in setOf(
-                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
-                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
-                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
-                )
-                if (isFormatError && !liveFallbackAttempted) {
+                val fallbackUrl = when {
+                    url.contains(Regex("""(?i)\.m3u8(?=[?#]|$)""")) ->
+                        url.replace(Regex("""(?i)\.m3u8(?=[?#]|$)"""), ".ts")
+                    url.contains(Regex("""(?i)\.ts(?=[?#]|$)""")) ->
+                        url.replace(Regex("""(?i)\.ts(?=[?#]|$)"""), ".m3u8")
+                    else -> null
+                }
+                if (fallbackUrl != null && !liveFallbackAttempted) {
                     liveFallbackAttempted = true
-                    val mimeType = if (activeLiveMimeType == MimeTypes.APPLICATION_M3U8) {
-                        MimeTypes.VIDEO_MP2T
-                    } else {
+                    activeLiveUrl = fallbackUrl
+                    val mimeType = if (fallbackUrl.contains(Regex("""(?i)\.m3u8(?=[?#]|$)"""))) {
                         MimeTypes.APPLICATION_M3U8
-                    }
+                    } else MimeTypes.VIDEO_MP2T
                     activeLiveMimeType = mimeType
                     livePlaybackBuffering = true
-                    exoPlayer.setMediaItem(MediaItem.Builder().setUri(url).setMimeType(mimeType).build())
-                    exoPlayer.prepare()
-                    exoPlayer.playWhenReady = true
+                    prepareLiveSource(fallbackUrl, mimeType)
                 } else {
                     livePlaybackBuffering = false
                     livePlaybackError = "No se pudo reproducir este canal. Puede estar caído o usar un formato no compatible."
@@ -574,9 +592,13 @@ fun MastvMobileApp() {
         val mediaItem = MediaItem.Builder().setUri(url).apply {
             mimeType?.let { setMimeType(it) }
         }.build()
-        exoPlayer.setMediaItem(mediaItem)
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+        if (isLive && mimeType != null) {
+            prepareLiveSource(url, mimeType)
+        } else {
+            exoPlayer.setMediaItem(mediaItem)
+            exoPlayer.prepare()
+            exoPlayer.playWhenReady = true
+        }
     }
 
     fun applyAccountInfo(info: JSONObject, expirationMillis: Long?) {
@@ -957,7 +979,7 @@ fun MastvMobileApp() {
                 2 -> SportsScreen(selectedServer.url, username, password, apiCache, prefs) { channel ->
                     selectedLiveChannel = channel
                     currentTab = 1
-                    playUrl(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "${selectedServer.url}/live/$username/$password/${channel.id}", isLive = true)
+                    playUrl(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "${selectedServer.url}/live/$username/$password/${channel.id}.m3u8", isLive = true)
                 }
                 3 -> VodHomeScreen(selectedServer.url, username, password, true, apiCache) { u, t -> fullscreenVideo = u to t; playUrl(u) }
                 4 -> SettingsScreen(username, expText, daysLeft, consText, selectedServer.name, accountType) {
@@ -1474,7 +1496,7 @@ fun LiveTvScreen(
         if (channels.isEmpty()) return
         val channel = channels[index.coerceIn(channels.indices)]
         activeCh = channel
-        onPlay(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "$dns/live/$user/$pass/${channel.id}")
+        onPlay(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "$dns/live/$user/$pass/${channel.id}.m3u8")
     }
 
     fun stepChannel(delta: Int) {
