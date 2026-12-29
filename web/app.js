@@ -751,29 +751,45 @@ function renderLiveChannels(list) {
 }
 document.getElementById('live-search').oninput = (e) => renderLiveChannels(liveChannels.filter(c => (c.name || '').toLowerCase().includes(e.target.value.toLowerCase())));
 function playLive(ch) {
-    const v = document.getElementById('video-player'), url = `${session.dns}/live/${session.username}/${session.password}/${ch.stream_id}.ts`;
-    const hlsUrl = url.replace(/\.ts(?:\?.*)?$/i, ".m3u8");
+    const v = document.getElementById('video-player');
+    const hlsUrl = `${session.dns}/live/${session.username}/${session.password}/${ch.stream_id}.m3u8`;
+    const tsUrl = hlsUrl.replace(/\.m3u8(?=[?#]|$)/i, ".ts");
     const badge = document.getElementById('live-badge');
+    let fallbackAttempted = false;
+    v.onerror = null;
+    v.onplaying = () => { badge.textContent = 'EN VIVO: ' + ch.name; };
     badge.textContent = 'Conectando: ' + ch.name;
     if (hls) hls.destroy();
+    const fallbackToTs = () => {
+        if (fallbackAttempted) return false;
+        fallbackAttempted = true;
+        if (hls) {
+            hls.destroy();
+            hls = null;
+        }
+        v.onerror = () => { badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible'; };
+        v.src = tsUrl;
+        v.play().catch(() => { badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible'; });
+        return true;
+    };
     if (Hls.isSupported()) {
-        hls = new Hls();
-        hls.loadSource(hlsUrl);
-        hls.attachMedia(v);
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        const player = hls = new Hls();
+        player.loadSource(hlsUrl);
+        player.attachMedia(v);
+        player.on(Hls.Events.MANIFEST_PARSED, () => {
             badge.textContent = 'EN VIVO: ' + ch.name;
             v.play();
         });
-        hls.on(Hls.Events.ERROR, (_, data) => {
+        player.on(Hls.Events.ERROR, (_, data) => {
+            if (hls !== player) return;
             if (data.fatal) {
-                hls.destroy();
-                hls = null;
-                badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible';
+                if (!fallbackToTs()) badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible';
             }
         });
     } else {
-        v.onerror = () => { badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible'; };
-        v.onplaying = () => { badge.textContent = 'EN VIVO: ' + ch.name; };
+        v.onerror = () => {
+            if (!fallbackToTs()) badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible';
+        };
         v.src = hlsUrl;
         v.play().catch(() => { badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible'; });
     }
