@@ -10,6 +10,8 @@
 <style>
 body{background:#0d0d0d;color:#fff;font-family:system-ui,-apple-system,sans-serif}
 .no-scrollbar::-webkit-scrollbar{display:none}
+#saved-accounts-list>*{animation:saved-account-enter .22s ease-out both}
+@keyframes saved-account-enter{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
 .tab-active{color:#ff5e00}
 .poster-placeholder{background:#1A1A1A;color:#6b7280}
 nav.fixed.bottom-0{display:grid;grid-template-columns:repeat(5,minmax(0,1fr))}
@@ -53,6 +55,10 @@ nav.fixed.bottom-0>button>span{display:block;width:100%;overflow:hidden;white-sp
       <p id="login-error" class="text-red-400 text-xs text-center bg-red-950/60 py-2 rounded-lg hidden"></p>
       <button type="submit" id="btn-login" class="w-full bg-[#ff5500] hover:bg-orange-500 text-white font-bold py-3.5 rounded-xl uppercase tracking-wider text-sm shadow-lg shadow-orange-600/25">Entrar</button>
     </form>
+    <section id="saved-accounts-section" class="mt-5 overflow-hidden opacity-100 transition-[max-height,opacity] duration-300 ease-out" aria-label="Cuentas guardadas">
+      <h2 class="mb-2 text-sm font-bold text-white">Cuentas guardadas</h2>
+      <div id="saved-accounts-list" class="flex gap-2 overflow-x-auto pb-1"></div>
+    </section>
   </div>
 </div>
 

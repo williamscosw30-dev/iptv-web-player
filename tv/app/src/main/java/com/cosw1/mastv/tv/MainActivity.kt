@@ -23,6 +23,7 @@ import androidx.activity.compose.setContent
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -555,6 +556,13 @@ fun MastvMobileApp() {
                 )
                 return
             }
+            if (!info.optString("status").equals("Active", ignoreCase = true)) {
+                loginError = LoginBannerError(
+                    "La cuenta no está activa. Revisa el estado de tu suscripción con tu proveedor.",
+                    LoginErrorType.SERVER,
+                )
+                return
+            }
             val expirationMillis = parseXtreamExpirationMillis(info.opt("exp_date")?.toString())
             if (expirationMillis != null && expirationMillis < System.currentTimeMillis()) {
                 loginError = LoginBannerError(
@@ -634,6 +642,11 @@ fun MastvMobileApp() {
                     loginError = LoginBannerError(
                         "Usuario o contraseña incorrectos. Revisa tus datos e intenta nuevamente.",
                         LoginErrorType.CREDENTIALS,
+                    )
+                } else if (!info.optString("status").equals("Active", ignoreCase = true)) {
+                    loginError = LoginBannerError(
+                        "La cuenta no está activa. Revisa el estado de tu suscripción con tu proveedor.",
+                        LoginErrorType.SERVER,
                     )
                 } else {
                     val expirationMillis = parseXtreamExpirationMillis(info.opt("exp_date")?.toString())
