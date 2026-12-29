@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -39,10 +40,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.EmojiEvents
+import androidx.compose.material.icons.filled.Event
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -51,6 +54,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -69,8 +73,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
@@ -80,10 +87,20 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ConcurrentHashMap
 
 private const val SPORTS_REMINDERS_KEY = "sports_reminders"
 private const val SPORTS_NOTIFICATION_CHANNEL = "sports_events"
+private val SportsOrange = Color(0xFFFF6B00)
+private val espnScheduleCache = ConcurrentHashMap<String, List<ScheduledSportEvent>>()
+private val espnStandingsCache = ConcurrentHashMap<String, List<SportStandingRow>>()
+private val espnLeagues = listOf(
+    "soccer/eng.1", "soccer/esp.1", "soccer/ita.1", "soccer/ger.1", "soccer/fra.1",
+    "soccer/por.1", "soccer/eng.2", "soccer/uefa.champions", "soccer/conmebol.libertadores",
+    "soccer/conmebol.sudamericana", "soccer/arg.1", "soccer/bra.1", "soccer/col.1",
+    "soccer/chi.1", "soccer/uru.1", "soccer/ecu.1", "soccer/per.1",
+    "basketball/nba", "basketball/euroleague", "basketball/bra.1", "football/nfl", "mma/ufc",
+)
 
 private data class ScheduledSportEvent(
     val id: String,
@@ -92,6 +109,25 @@ private data class ScheduledSportEvent(
     val league: String,
     val startUtc: Long,
     val endUtc: Long?,
+    val leaguePath: String = "",
+    val homeTeam: String = "",
+    val awayTeam: String = "",
+    val homeLogo: String = "",
+    val awayLogo: String = "",
+    val leagueLogo: String = "",
+    val country: String = "",
+    val venue: String = "",
+    val round: String = "",
+    val gameState: String = "",
+)
+
+private data class SportStandingRow(
+    val rank: String,
+    val team: String,
+    val logo: String,
+    val played: String,
+    val difference: String,
+    val points: String,
 )
 
 class SportsReminderReceiver : BroadcastReceiver() {
@@ -134,7 +170,7 @@ private fun reminderIntent(
     channelName: String,
 ): PendingIntent {
     val intent = Intent(context, SportsReminderReceiver::class.java).apply {
-        action = "com.cosw1.mastv.tv.SPORTS_REMINDER"
+        action = "com.cosw1.mastv.SPORTS_REMINDER"
         data = Uri.parse("mastv-tv://sports-reminder/${Uri.encode(id)}")
         putExtra("event_id", id)
         putExtra("title", title)
@@ -232,76 +268,203 @@ private suspend fun fetchChannelEvents(
     return parseEvents(channel, category, short)
 }
 
-private suspend fun fetchEspnEvents(channels: List<StreamItem>): List<ScheduledSportEvent> {
-    val leagues = listOf(
-        "soccer/eng.1", "soccer/esp.1", "soccer/ita.1", "soccer/ger.1",
-        "soccer/fra.1", "soccer/uefa.champions", "soccer/uefa.europa", "soccer/usa.1",
-        "basketball/nba", "football/nfl", "hockey/nhl", "baseball/mlb",
+private fun espnDateKey(calendar: Calendar): String =
+    SimpleDateFormat("yyyyMMdd", Locale.US).format(calendar.time)
+
+private suspend fun fetchEspnStandings(leaguePath: String): List<SportStandingRow> {
+    espnStandingsCache[leaguePath]?.let { return it }
+    val payload = JSONObject(
+        fetchText("https://site.api.espn.com/apis/site/v2/sports/$leaguePath/standings", 10_000),
     )
-    val date = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
-    val failedRequests = AtomicInteger()
+    val groups = payload.optJSONArray("children")
+    val entries = mutableListOf<JSONObject>()
+    payload.optJSONObject("standings")?.optJSONArray("entries")?.let { rootEntries ->
+        for (index in 0 until rootEntries.length()) rootEntries.optJSONObject(index)?.let(entries::add)
+    }
+    if (groups != null) {
+        for (groupIndex in 0 until groups.length()) {
+            groups.optJSONObject(groupIndex)?.optJSONObject("standings")?.optJSONArray("entries")?.let { groupEntries ->
+                for (index in 0 until groupEntries.length()) groupEntries.optJSONObject(index)?.let(entries::add)
+            }
+        }
+    }
+    val uniqueEntries = entries.distinctBy { entry ->
+        val team = entry.optJSONObject("team")
+        team?.optString("id")?.takeIf { it.isNotBlank() && it != "null" }
+            ?: team?.optString("displayName").orEmpty()
+    }
+    val standings = uniqueEntries.mapIndexedNotNull { index, entry ->
+        val team = entry.optJSONObject("team") ?: return@mapIndexedNotNull null
+        val stats = entry.optJSONArray("stats") ?: JSONArray()
+        fun stat(vararg names: String): String {
+            for (i in 0 until stats.length()) {
+                val item = stats.optJSONObject(i) ?: continue
+                if (names.any { it.equals(item.optString("name"), ignoreCase = true) || it.equals(item.optString("abbreviation"), ignoreCase = true) }) {
+                    return item.optString("displayValue").takeIf(String::isNotBlank)
+                        ?: item.opt("value")?.toString()?.takeIf { it != "null" }.orEmpty()
+                }
+            }
+            return "—"
+        }
+        SportStandingRow(
+            rank = stat("rank", "playoffSeed").let { it.takeUnless { value -> value == "—" }.orEmpty().ifBlank { (index + 1).toString() } },
+            team = team.optString("displayName").ifBlank { team.optString("name") },
+            logo = team.optJSONArray("logos")?.optJSONObject(0)?.optString("href").orEmpty()
+                .ifBlank { team.optString("logo") },
+            played = stat("gamesPlayed", "GP"),
+            difference = stat("pointDifferential", "DIFF"),
+            points = stat("points", "PTS"),
+        )
+    }
+    espnStandingsCache[leaguePath] = standings
+    return standings
+}
+
+private fun channelsForEvent(event: ScheduledSportEvent, channels: List<StreamItem>): List<StreamItem> {
+    val keywords = when {
+        event.leaguePath.startsWith("basketball/") -> listOf("espn", "nba tv", "eventos", "fox sports")
+        event.leaguePath == "football/nfl" -> listOf("espn", "nfl", "eventos", "fox sports")
+        event.leaguePath == "mma/ufc" -> listOf("ufc", "espn", "eventos")
+        event.country == "Argentina" -> listOf("espn", "d sports", "dsports", "fox sports", "tyc", "tnt sports", "eventos")
+        event.country == "Colombia" -> listOf("espn", "d sports", "dsports", "win sports", "eventos")
+        else -> listOf("espn", "d sports", "dsports", "fox sports", "tnt sports", "tyc", "win sports", "goltv", "bein", "eventos")
+    }
+    return channels.filter { channel -> keywords.any { channel.name.contains(it, ignoreCase = true) } }
+        .distinctBy(StreamItem::id)
+}
+
+private fun leagueCountry(leaguePath: String): String = when {
+    leaguePath.startsWith("soccer/eng") -> "England"
+    leaguePath == "soccer/esp.1" -> "Spain"
+    leaguePath == "soccer/ita.1" -> "Italy"
+    leaguePath == "soccer/ger.1" -> "Germany"
+    leaguePath == "soccer/fra.1" -> "France"
+    leaguePath == "soccer/por.1" -> "Portugal"
+    leaguePath.contains("uefa") -> "Europe"
+    leaguePath.contains("conmebol") -> "South America"
+    leaguePath == "soccer/arg.1" -> "Argentina"
+    leaguePath == "soccer/bra.1" || leaguePath == "basketball/bra.1" -> "Brazil"
+    leaguePath == "soccer/col.1" -> "Colombia"
+    leaguePath == "soccer/chi.1" -> "Chile"
+    leaguePath == "soccer/uru.1" -> "Uruguay"
+    leaguePath == "soccer/ecu.1" -> "Ecuador"
+    leaguePath == "soccer/per.1" -> "Peru"
+    leaguePath == "basketball/nba" -> "USA"
+    leaguePath == "basketball/euroleague" -> "Europe"
+    leaguePath == "football/nfl" -> "USA"
+    else -> "Deportes"
+}
+
+private suspend fun fetchEspnDate(date: String, semaphore: Semaphore): List<ScheduledSportEvent> {
+    espnScheduleCache[date]?.let { return it }
     val events = coroutineScope {
-        leagues.map { leaguePath ->
+        espnLeagues.map { leaguePath ->
             async {
-                try {
-                    val payload = JSONObject(
-                        fetchText(
-                            "https://site.api.espn.com/apis/site/v2/sports/$leaguePath/scoreboard?dates=$date",
-                            10_000,
-                        ),
-                    )
-                    val league = payload.optJSONArray("leagues")?.optJSONObject(0)
-                        ?.optString("name")?.takeIf(String::isNotBlank)
-                        ?: leaguePath.substringAfter('/')
-                    val channel = channels.firstOrNull { it.name.contains(league, ignoreCase = true) }
-                    val items = payload.optJSONArray("events") ?: return@async emptyList()
-                    (0 until items.length()).mapNotNull { index ->
-                        val item = items.optJSONObject(index) ?: return@mapNotNull null
-                        val start = listOf(
-                            "yyyy-MM-dd'T'HH:mm:ss.SSSX",
-                            "yyyy-MM-dd'T'HH:mm:ssX",
-                            "yyyy-MM-dd'T'HH:mmX",
+                semaphore.withPermit {
+                    try {
+                        val payload = JSONObject(
+                            fetchText(
+                                "https://site.api.espn.com/apis/site/v2/sports/$leaguePath/scoreboard?dates=$date",
+                                10_000,
+                            ),
                         )
-                            .firstNotNullOfOrNull { pattern ->
+                        val league = payload.optJSONArray("leagues")?.optJSONObject(0)
+                            ?.optString("name")?.takeIf(String::isNotBlank)
+                            ?: leaguePath.substringAfter('/')
+                        val leagueLogo = payload.optJSONArray("leagues")?.optJSONObject(0)
+                            ?.optJSONArray("logos")?.optJSONObject(0)?.optString("href").orEmpty()
+                        val items = payload.optJSONArray("events") ?: return@withPermit emptyList()
+                        (0 until items.length()).mapNotNull { index ->
+                            val item = items.optJSONObject(index) ?: return@mapNotNull null
+                            val start = listOf(
+                                "yyyy-MM-dd'T'HH:mm:ss.SSSX",
+                                "yyyy-MM-dd'T'HH:mm:ssX",
+                                "yyyy-MM-dd'T'HH:mmX",
+                            ).firstNotNullOfOrNull { pattern ->
                                 runCatching {
                                     SimpleDateFormat(pattern, Locale.US)
                                         .apply { timeZone = TimeZone.getTimeZone("UTC"); isLenient = false }
                                         .parse(item.optString("date"))?.time
                                 }.getOrNull()
+                            } ?: return@mapNotNull null
+                            val competition = item.optJSONArray("competitions")?.optJSONObject(0)
+                            val competitors = competition?.optJSONArray("competitors")
+                            val competitorList = (0 until (competitors?.length() ?: 0))
+                                .mapNotNull { competitors?.optJSONObject(it) }
+                            val home = competitorList.firstOrNull { it.optString("homeAway") == "home" }
+                                ?: competitorList.getOrNull(0)
+                            val away = competitorList.firstOrNull { it.optString("homeAway") == "away" }
+                                ?: competitorList.getOrNull(1)
+                            fun competitorName(competitor: JSONObject?): String {
+                                val participant = competitor?.optJSONObject("team") ?: competitor?.optJSONObject("athlete")
+                                return participant?.optString("displayName").orEmpty()
+                                    .ifBlank { competitor?.optString("displayName").orEmpty() }
                             }
-                            ?: return@mapNotNull null
-                        val competition = item.optJSONArray("competitions")?.optJSONObject(0)
-                        val competitors = competition?.optJSONArray("competitors")
-                        val names = (0 until (competitors?.length() ?: 0)).mapNotNull { teamIndex ->
-                            competitors?.optJSONObject(teamIndex)?.optJSONObject("team")
-                                ?.optString("displayName")?.takeIf(String::isNotBlank)
+                            val homeTeam = competitorName(home)
+                            val awayTeam = competitorName(away)
+                            val title = if (homeTeam.isNotBlank() && awayTeam.isNotBlank()) {
+                                "$homeTeam vs $awayTeam"
+                            } else item.optString("name").takeIf(String::isNotBlank) ?: return@mapNotNull null
+                            val week = item.optJSONObject("week")?.optString("text").orEmpty()
+                            val note = competition?.optJSONArray("notes")?.optJSONObject(0)
+                                ?.optString("headline").orEmpty()
+                            val status = item.optJSONObject("status")?.optJSONObject("type")
+                            val venue = competition?.optJSONObject("venue")
+                            val venueName = listOfNotNull(
+                                venue?.optString("fullName")?.takeIf(String::isNotBlank),
+                                venue?.optJSONObject("address")?.optString("city")?.takeIf(String::isNotBlank),
+                            ).joinToString(" · ")
+                            ScheduledSportEvent(
+                                id = "espn:${item.optString("id")}",
+                                channel = null,
+                                title = title,
+                                league = league,
+                                startUtc = start,
+                                endUtc = null,
+                                leaguePath = leaguePath,
+                                homeTeam = homeTeam,
+                                awayTeam = awayTeam,
+                                homeLogo = (home?.optJSONObject("team") ?: home?.optJSONObject("athlete"))
+                                    ?.optString("logo").orEmpty().ifBlank { home?.optString("logo").orEmpty() },
+                                awayLogo = (away?.optJSONObject("team") ?: away?.optJSONObject("athlete"))
+                                    ?.optString("logo").orEmpty().ifBlank { away?.optString("logo").orEmpty() },
+                                leagueLogo = leagueLogo,
+                                country = leagueCountry(leaguePath),
+                                venue = venueName,
+                                round = note.ifBlank { week },
+                                gameState = status?.optString("state").orEmpty(),
+                            )
                         }
-                        val title = if (names.size >= 2) "${names[0]} vs ${names[1]}" else {
-                            item.optString("name").takeIf(String::isNotBlank) ?: return@mapNotNull null
-                        }
-                        ScheduledSportEvent(
-                            id = "espn:${item.optString("id")}",
-                            channel = channel,
-                            title = title,
-                            league = league,
-                            startUtc = start,
-                            endUtc = null,
-                        )
+                    } catch (exception: CancellationException) {
+                        throw exception
+                    } catch (exception: Exception) {
+                        Log.w("SportsSchedule", "ESPN schedule request failed for $leaguePath: ${exception.javaClass.simpleName}")
+                        emptyList()
                     }
-                } catch (exception: CancellationException) {
-                    throw exception
-                } catch (exception: Exception) {
-                    failedRequests.incrementAndGet()
-                    Log.w("SportsSchedule", "ESPN schedule request failed for $leaguePath: ${exception.javaClass.simpleName}")
-                    emptyList()
                 }
             }
-        }.awaitAll().flatten()
+        }.awaitAll().flatten().distinctBy(ScheduledSportEvent::id).sortedBy(ScheduledSportEvent::startUtc)
     }
-    if (events.isEmpty() && failedRequests.get() == leagues.size) {
-        throw IllegalStateException("La fuente ESPN no está disponible")
+    espnScheduleCache[date] = events
+    return events
+}
+
+private suspend fun fetchEspnEvents(): List<ScheduledSportEvent> {
+    val start = Calendar.getInstance()
+    start.set(Calendar.HOUR_OF_DAY, 0)
+    start.set(Calendar.MINUTE, 0)
+    start.set(Calendar.SECOND, 0)
+    start.set(Calendar.MILLISECOND, 0)
+    val dates = (0..6).map { offset ->
+        val day = (start.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, offset) }
+        espnDateKey(day)
     }
-    return events.distinctBy(ScheduledSportEvent::id)
+    val semaphore = Semaphore(8)
+    return coroutineScope {
+        dates.map { date -> async { fetchEspnDate(date, semaphore) } }
+            .awaitAll().flatten().distinctBy(ScheduledSportEvent::id)
+            .sortedBy(ScheduledSportEvent::startUtc)
+    }
 }
 
 private fun dateKey(time: Long): Pair<Int, Int> =
@@ -351,7 +514,10 @@ fun SportsScreen(
         sportsChannels = emptyList()
         try {
             val credentials = "username=${queryValue(user)}&password=${queryValue(pass)}"
-            val sportsRegex = Regex("deportes|eventos|espn|fox\\s*sports|d\\s*sports|ufc|nba|nfl", RegexOption.IGNORE_CASE)
+            val sportsRegex = Regex(
+                "deportes|eventos|espn|fox\\s*sports|d\\s*sports|dsports|tyc|win\\s*sports|gol\\s*tv|nba\\s*tv|nfl|ufc|tnt\\s*sports|bein",
+                RegexOption.IGNORE_CASE,
+            )
             val channelsByCategory = try {
                 withTimeout(15_000) {
                     val categoriesJson = JSONArray(apiCache.fetch("$dns/player_api.php?$credentials&action=get_live_categories", 12_000))
@@ -375,20 +541,27 @@ fun SportsScreen(
                     coroutineScope {
                         cachedChannels + sportsCategories.map { category ->
                             async {
-                                val url = "$dns/player_api.php?$credentials&action=get_live_streams&category_id=${queryValue(category.id)}"
-                                val channelJson = JSONArray(apiCache.fetch(url, 12_000))
-                                category to (0 until channelJson.length()).mapNotNull { index ->
-                                    val item = channelJson.optJSONObject(index) ?: return@mapNotNull null
-                                    val name = item.optString("name")
-                                    if (!sportsRegex.containsMatchIn(name) && !sportsRegex.containsMatchIn(category.name)) {
-                                        return@mapNotNull null
+                                try {
+                                    val url = "$dns/player_api.php?$credentials&action=get_live_streams&category_id=${queryValue(category.id)}"
+                                    val channelJson = JSONArray(apiCache.fetch(url, 12_000))
+                                    category to (0 until channelJson.length()).mapNotNull { index ->
+                                        val item = channelJson.optJSONObject(index) ?: return@mapNotNull null
+                                        val name = item.optString("name")
+                                        if (!sportsRegex.containsMatchIn(name) && !sportsRegex.containsMatchIn(category.name)) {
+                                            return@mapNotNull null
+                                        }
+                                        StreamItem(
+                                            id = item.optString("stream_id"),
+                                            name = name,
+                                            icon = item.optString("stream_icon"),
+                                            categoryId = category.id,
+                                        )
                                     }
-                                    StreamItem(
-                                        id = item.optString("stream_id"),
-                                        name = name,
-                                        icon = item.optString("stream_icon"),
-                                        categoryId = category.id,
-                                    )
+                                } catch (exception: CancellationException) {
+                                    throw exception
+                                } catch (exception: Exception) {
+                                    Log.w("SportsSchedule", "Xtream channel lookup failed for ${category.name}: ${exception.javaClass.simpleName}")
+                                    category to emptyList()
                                 }
                             }
                         }.awaitAll()
@@ -400,41 +573,9 @@ fun SportsScreen(
                 Log.w("SportsSchedule", "Xtream sports channel lookup failed: ${exception.javaClass.simpleName}")
                 emptyList()
             }
-            sportsChannels = channelsByCategory.flatMap { it.second }.distinctBy(StreamItem::id).take(30)
-            val fetched = withTimeoutOrNull(15_000) {
-                coroutineScope {
-                    channelsByCategory.flatMap { (category, categoryChannels) ->
-                        categoryChannels.filter { channel -> sportsChannels.any { it.id == channel.id } }
-                            .chunked(6).flatMap { batch ->
-                                batch.map { channel ->
-                                    async {
-                                        try {
-                                            fetchChannelEvents(dns, credentials, channel, category.name, apiCache)
-                                        } catch (exception: CancellationException) {
-                                            throw exception
-                                        } catch (exception: Exception) {
-                                            Log.w("SportsSchedule", "Xtream EPG lookup failed for ${channel.name}: ${exception.javaClass.simpleName}")
-                                            emptyList()
-                                        }
-                                    }
-                                }.awaitAll().flatten()
-                            }
-                    }
-                }
-            }.orEmpty()
-            var orderedEvents = fetched
-            if (orderedEvents.isEmpty()) {
-                orderedEvents = try {
-                    withTimeout(15_000) { fetchEspnEvents(sportsChannels) }
-                } catch (exception: CancellationException) {
-                    throw exception
-                } catch (exception: Exception) {
-                    Log.e("SportsSchedule", "Xtream EPG and ESPN schedule lookup failed: ${exception.javaClass.simpleName}")
-                    error = "No se pudo cargar la programación deportiva desde Xtream ni ESPN."
-                    emptyList()
-                }
-            }
-            orderedEvents = orderedEvents.sortedBy(ScheduledSportEvent::startUtc)
+            sportsChannels = channelsByCategory.flatMap { it.second }.distinctBy(StreamItem::id)
+            val orderedEvents = withTimeoutOrNull(75_000) { fetchEspnEvents() }
+                .orEmpty().sortedBy(ScheduledSportEvent::startUtc)
             events = orderedEvents
             val savedReminders = reminderPrefs.getStringSet(SPORTS_REMINDERS_KEY, emptySet()).orEmpty()
             orderedEvents.filter { it.id in savedReminders }.forEach { scheduleReminder(context, it) }
@@ -446,21 +587,23 @@ fun SportsScreen(
         }
     }
 
-    val grouped = remember(events) { events.groupBy(ScheduledSportEvent::league).toSortedMap() }
-    var expandedLeagues by remember(events) { mutableStateOf(grouped.keys.toSet()) }
     val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     val dayFormat = remember { SimpleDateFormat("EEE", Locale("es")) }
     val dateFormat = remember { SimpleDateFormat("dd/MM", Locale.getDefault()) }
     val now = System.currentTimeMillis()
     val selectedKey = days.getOrNull(selectedDay)?.timeInMillis?.let(::dateKey)
     val visibleEvents = when (selectedTab) {
-        "DÍAS" -> events.filter { dateKey(it.startUtc) == selectedKey }
+        "DÍAS", "LIGAS" -> events.filter { dateKey(it.startUtc) == selectedKey }
         else -> events
     }
+    val grouped = remember(visibleEvents) {
+        visibleEvents.groupBy { "${it.country} • ${it.league}" }.toSortedMap()
+    }
+    var expandedLeagues by remember(visibleEvents) { mutableStateOf(grouped.keys.toSet()) }
 
     Column(Modifier.fillMaxSize().background(BgDark).padding(horizontal = 12.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Default.EmojiEvents, contentDescription = null, tint = OrangeMain)
+            Icon(Icons.Default.EmojiEvents, contentDescription = null, tint = SportsOrange)
             Spacer(Modifier.width(8.dp))
             Text("PARTIDOS", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Black)
         }
@@ -470,19 +613,19 @@ fun SportsScreen(
         ) {
             listOf("HORARIO", "LIGAS", "DÍAS").forEach { tab ->
                 Column(
-                    Modifier.weight(1f).clickable { selectedTab = tab },
+                    Modifier.weight(1f).tvFocusAffordance().clickable { selectedTab = tab },
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
                         tab,
-                        color = if (selectedTab == tab) OrangeMain else Color.Gray,
+                        color = if (selectedTab == tab) SportsOrange else Color.Gray,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(vertical = 8.dp),
                     )
                     Box(
                         Modifier.fillMaxWidth().height(2.dp)
-                            .background(if (selectedTab == tab) OrangeMain else Color.Transparent),
+                            .background(if (selectedTab == tab) SportsOrange else Color.Transparent),
                     )
                 }
             }
@@ -499,8 +642,9 @@ fun SportsScreen(
                         else -> dayFormat.format(day.time).replaceFirstChar { it.uppercase() }
                     }
                     Column(
-                        Modifier.clip(RoundedCornerShape(12.dp))
-                            .background(if (selectedDay == index) OrangeMain else CardDark)
+                        Modifier.tvFocusAffordance(shape = RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (selectedDay == index) SportsOrange else CardDark)
                             .clickable { selectedDay = index }
                             .padding(horizontal = 14.dp, vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -513,42 +657,28 @@ fun SportsScreen(
         }
         if (selectedMatch != null) {
             val match = selectedMatch!!
-            val channels = events.filter {
-                it.title == match.title && kotlin.math.abs(it.startUtc - match.startUtc) < 60 * 60 * 1000
-            }.mapNotNull(ScheduledSportEvent::channel).distinctBy(StreamItem::id)
-            val channelsToShow = if (channels.isEmpty()) listOfNotNull(match.channel) else channels
+            val channelsToShow = (channelsForEvent(match, sportsChannels) + listOfNotNull(match.channel))
+                .distinctBy(StreamItem::id)
             SportMatchDetail(
                 match,
                 channelsToShow,
                 timeFormat,
+                onLoadStandings = ::fetchEspnStandings,
                 onClose = { selectedMatch = null },
                 onPlay = onSelectMatch,
             )
         } else when {
             loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = OrangeMain)
+                CircularProgressIndicator(color = SportsOrange)
             }
             error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(error.orEmpty(), color = Color.LightGray)
             }
-            events.isEmpty() && sportsChannels.isNotEmpty() -> LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                items(sportsChannels, key = StreamItem::id) { channel ->
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                            .background(CardDark).clickable { onSelectMatch(channel) }
-                            .padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(channel.name, color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                        Icon(Icons.Default.PlayArrow, contentDescription = "Ver canal", tint = OrangeMain)
-                    }
-                }
-            }
             events.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("El servidor no publica horarios EPG para los canales deportivos.", color = Color.Gray)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Default.Event, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(34.dp))
+                    Text("No hay partidos este día", color = Color.Gray, modifier = Modifier.padding(top = 8.dp))
+                }
             }
             selectedTab == "LIGAS" -> LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -559,6 +689,7 @@ fun SportsScreen(
                         Row(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                                 .background(Color(0xFF18110C))
+                                .tvFocusAffordance(shape = RoundedCornerShape(12.dp))
                                 .clickable {
                                     expandedLeagues = if (league in expandedLeagues) {
                                         expandedLeagues - league
@@ -568,19 +699,23 @@ fun SportsScreen(
                                 }.padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(league, color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                            val liveCount = leagueEvents.count { event ->
-                                event.endUtc?.let { event.startUtc <= now && it > now } == true
+                            val representative = leagueEvents.first()
+                            if (representative.leagueLogo.isNotBlank()) {
+                                AsyncImage(representative.leagueLogo, contentDescription = null, modifier = Modifier.size(28.dp))
+                            } else {
+                                Icon(Icons.Default.EmojiEvents, contentDescription = null, tint = SportsOrange, modifier = Modifier.size(24.dp))
                             }
+                            Text(league, color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).padding(start = 8.dp))
                             Text(
-                                if (liveCount > 0) "$liveCount EN VIVO" else "${leagueEvents.size}",
-                                color = if (liveCount > 0) Color(0xFF4ADE80) else OrangeMain,
+                                "${leagueEvents.size}",
+                                color = Color.White,
                                 fontWeight = FontWeight.Black,
+                                modifier = Modifier.clip(CircleShape).background(SportsOrange).padding(horizontal = 9.dp, vertical = 5.dp),
                             )
                             Icon(
                                 if (league in expandedLeagues) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                                 contentDescription = null,
-                                tint = OrangeMain,
+                                tint = SportsOrange,
                             )
                         }
                     }
@@ -591,15 +726,16 @@ fun SportsScreen(
                                 requestPermission = { permission -> permissionLauncher.launch(permission) },
                                 onRemindersChanged = { reminders = it },
                                 onOpenDetail = { selectedMatch = event },
-                            ) {
-                                event.channel?.let(onSelectMatch)
-                            }
+                            ) { channelsForEvent(event, sportsChannels).firstOrNull()?.let(onSelectMatch) }
                         }
                     }
                 }
             }
             visibleEvents.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("No hay partidos este día", color = Color.Gray)
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Default.Event, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(34.dp))
+                    Text("No hay partidos este día", color = Color.Gray, modifier = Modifier.padding(top = 8.dp))
+                }
             }
             else -> LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -611,9 +747,7 @@ fun SportsScreen(
                         requestPermission = { permission -> permissionLauncher.launch(permission) },
                         onRemindersChanged = { reminders = it },
                         onOpenDetail = { selectedMatch = event },
-                    ) {
-                        event.channel?.let(onSelectMatch)
-                    }
+                    ) { channelsForEvent(event, sportsChannels).firstOrNull()?.let(onSelectMatch) }
                 }
             }
         }
@@ -633,62 +767,54 @@ private fun SportEventRow(
     onOpenDetail: () -> Unit,
     onPlay: () -> Unit,
 ) {
-    val isLive = event.endUtc?.let { event.startUtc <= now && it > now } == true
-    val isFinished = event.endUtc?.let { it <= now } == true
+    val isLive = event.gameState == "in" || event.endUtc?.let { event.startUtc <= now && it > now } == true
+    val isFinished = event.gameState == "post" || event.endUtc?.let { it <= now } == true
     val reminded = event.id in reminders
-    val elapsedMinutes = if (isLive) ((now - event.startUtc) / 60000).toInt().coerceAtLeast(1) else 0
     val today = dateKey(now)
     val eventKey = dateKey(event.startUtc)
     val tomorrow = Calendar.getInstance().apply { timeInMillis = now; add(Calendar.DAY_OF_YEAR, 1) }.let { dateKey(it.timeInMillis) }
-    val timeLabel = when {
-        eventKey == today -> "Hoy ${timeFormat.format(Date(event.startUtc))}"
-        eventKey == tomorrow -> "Mañana ${timeFormat.format(Date(event.startUtc))}"
-        else -> timeFormat.format(Date(event.startUtc))
+    val dayLabel = when {
+        eventKey == today -> "Hoy"
+        eventKey == tomorrow -> "Mañana"
+        else -> SimpleDateFormat("dd/MM", Locale.getDefault()).format(Date(event.startUtc))
     }
+    val teams = event.title.split(Regex("\\s+(?:vs\\.?|v\\.?|contra|[-–—])\\s+", RegexOption.IGNORE_CASE), limit = 2)
+    val homeTeam = event.homeTeam.ifBlank { teams.firstOrNull()?.trim().orEmpty() }
+    val awayTeam = event.awayTeam.ifBlank { teams.getOrNull(1)?.trim().orEmpty() }
     Row(
         Modifier.fillMaxWidth().padding(vertical = 4.dp)
             .background(CardDark, RoundedCornerShape(12.dp))
+            .tvFocusAffordance(shape = RoundedCornerShape(12.dp))
             .clickable(onClick = onOpenDetail)
             .padding(horizontal = 6.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.width(62.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                when {
-                    isLive -> "EN VIVO $elapsedMinutes'"
-                    isFinished -> "FINALIZADO"
-                    else -> timeLabel
-                },
-                color = if (isLive) Color(0xFF4ADE80) else if (isFinished) Color.Gray else OrangeMain,
-                fontSize = 8.sp,
-                fontWeight = FontWeight.Black,
-                maxLines = 1,
-            )
+        Column(Modifier.width(54.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(dayLabel, color = Color.LightGray, fontSize = 9.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(timeFormat.format(Date(event.startUtc)), color = SportsOrange, fontSize = 11.sp, fontWeight = FontWeight.Black)
         }
         Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                val teams = event.title.split(Regex("\\s+(?:vs\\.?|v\\.?|contra|[-–—])\\s+", RegexOption.IGNORE_CASE), limit = 2)
-                val first = teams.firstOrNull()?.trim().orEmpty()
-                val second = teams.getOrNull(1)?.trim().orEmpty()
-                if (second.isNotBlank()) {
-                    Box(Modifier.size(26.dp).clip(CircleShape).background(Color(0xFF27272A)), contentAlignment = Alignment.Center) {
-                        Text(first.take(2).uppercase(Locale.ROOT), color = Color.LightGray, fontSize = 8.sp, fontWeight = FontWeight.Black)
+                if (homeTeam.isNotBlank() && awayTeam.isNotBlank()) {
+                    if (event.homeLogo.isNotBlank()) {
+                        AsyncImage(event.homeLogo, contentDescription = homeTeam, modifier = Modifier.size(24.dp))
                     }
-                    Spacer(Modifier.width(5.dp))
-                } else if (!event.channel?.icon.isNullOrBlank()) {
-                    AsyncImage(model = event.channel?.icon, contentDescription = null, modifier = Modifier.size(26.dp).clip(CircleShape))
-                    Spacer(Modifier.width(5.dp))
+                    Text(homeTeam, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(" vs ", color = Color.Gray, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    if (event.awayLogo.isNotBlank()) {
+                        AsyncImage(event.awayLogo, contentDescription = awayTeam, modifier = Modifier.size(24.dp))
+                    }
+                    Text(awayTeam, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                } else {
+                    Text(event.title, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
-                Text(
-                    if (second.isNotBlank()) "$first  vs  $second" else event.title,
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
-            Text("${event.league} · ${event.channel?.name ?: "ESPN"}", color = Color.Gray, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("${event.country} · ${event.league}", color = Color.Gray, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (isLive || isFinished) {
+                    Text(if (isLive) "EN VIVO" else "FINALIZADO", color = if (isLive) Color(0xFF4ADE80) else Color.Gray, fontSize = 8.sp, fontWeight = FontWeight.Black)
+                }
+            }
         }
         IconButton(
             onClick = {
@@ -708,16 +834,16 @@ private fun SportEventRow(
                 }
             },
             enabled = reminded || event.startUtc > now,
-            modifier = Modifier.size(38.dp),
+            modifier = Modifier.size(38.dp).tvFocusAffordance(shape = CircleShape),
         ) {
             Icon(
                 if (reminded) Icons.Default.Notifications else Icons.Default.NotificationsOff,
                 contentDescription = if (reminded) "Desactivar recordatorio" else "Activar recordatorio",
-                tint = if (reminded) OrangeMain else Color.Gray,
+                tint = if (reminded) SportsOrange else Color.Gray,
                 modifier = Modifier.size(20.dp),
             )
         }
-        IconButton(onClick = onPlay, modifier = Modifier.size(38.dp).clip(CircleShape).background(OrangeMain)) {
+        IconButton(onClick = onPlay, modifier = Modifier.size(38.dp).tvFocusAffordance(shape = CircleShape).clip(CircleShape).background(SportsOrange)) {
             Icon(Icons.Default.PlayArrow, contentDescription = "Reproducir evento", tint = Color.White)
         }
     }
@@ -728,59 +854,139 @@ private fun SportMatchDetail(
     event: ScheduledSportEvent,
     channels: List<StreamItem>,
     timeFormat: SimpleDateFormat,
+    onLoadStandings: suspend (String) -> List<SportStandingRow>,
     onClose: () -> Unit,
     onPlay: (StreamItem) -> Unit,
 ) {
-    val teams = event.title.split(Regex("\\s+(?:vs\\.?|v\\.?|contra|[-–—])\\s+", RegexOption.IGNORE_CASE), limit = 2)
+    var standings by remember(event.leaguePath) { mutableStateOf<List<SportStandingRow>?>(null) }
+    var standingsLoading by remember(event.leaguePath) { mutableStateOf(true) }
+    var now by remember(event.id) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(event.id) {
+        while (true) {
+            delay(30_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    LaunchedEffect(event.leaguePath) {
+        if (event.leaguePath.isBlank()) {
+            standingsLoading = false
+            return@LaunchedEffect
+        }
+        try {
+            standings = onLoadStandings(event.leaguePath)
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            Log.w("SportsSchedule", "ESPN standings lookup failed for ${event.leaguePath}: ${exception.javaClass.simpleName}")
+            standings = emptyList()
+        } finally {
+            standingsLoading = false
+        }
+    }
+    val minutesUntilStart = ((event.startUtc - now) / 60_000).coerceAtLeast(0)
+    val statusLabel = when {
+        event.gameState == "in" -> "EN VIVO"
+        event.gameState == "post" -> "Finalizado"
+        minutesUntilStart >= 1440 -> "Empieza en ${(minutesUntilStart + 1439) / 1440} días"
+        else -> "Empieza en $minutesUntilStart min"
+    }
+    val fullDate = SimpleDateFormat("EEEE d 'de' MMMM '·' HH:mm", Locale("es")).format(Date(event.startUtc))
     Column(
-        Modifier.fillMaxSize().background(BgDark).padding(12.dp),
+        Modifier.fillMaxSize().background(BgDark).verticalScroll(rememberScrollState()).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onClose, modifier = Modifier.size(38.dp).clip(CircleShape).background(CardDark)) {
-                Icon(Icons.Default.ExpandLess, contentDescription = "Cerrar detalle", tint = Color.White)
+        Row(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(SportsOrange).padding(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onClose, modifier = Modifier.tvFocusAffordance(shape = CircleShape)) {
+                Icon(Icons.Default.ArrowBack, contentDescription = "Volver a partidos", tint = Color.White)
             }
-            Spacer(Modifier.width(8.dp))
-            Text("DÓNDE VERLO", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Black)
+            Text(
+                "${event.country} • ${event.league}${event.round.takeIf(String::isNotBlank)?.let { " - $it" }.orEmpty()}",
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Black,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
         Column(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(CardDark).padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(event.league.uppercase(Locale.ROOT), color = OrangeMain, fontSize = 10.sp, fontWeight = FontWeight.Black)
-            Spacer(Modifier.height(8.dp))
-            if (teams.size == 2) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
-                    listOf(teams[0].trim(), teams[1].trim()).forEachIndexed { index, team ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
+                val teams = listOf(
+                    event.homeTeam to event.homeLogo,
+                    event.awayTeam to event.awayLogo,
+                )
+                if (teams.all { it.first.isNotBlank() }) {
+                    teams.forEachIndexed { index, (team, logo) ->
                         Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(Modifier.size(48.dp).clip(CircleShape).background(Color(0xFF27272A)), contentAlignment = Alignment.Center) {
-                                Text(team.take(2).uppercase(Locale.ROOT), color = Color.White, fontWeight = FontWeight.Black)
+                            if (logo.isNotBlank()) {
+                                AsyncImage(logo, contentDescription = team, modifier = Modifier.size(56.dp))
+                            } else {
+                                Box(Modifier.size(56.dp).clip(CircleShape).background(Color(0xFF27272A)), contentAlignment = Alignment.Center) {
+                                    Text(team.take(2).uppercase(Locale.ROOT), color = Color.White, fontWeight = FontWeight.Black)
+                                }
                             }
                             Spacer(Modifier.height(6.dp))
                             Text(team, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 2)
                         }
                         if (index == 0) Text("vs", color = Color.Gray, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                     }
+                } else {
+                    Text(event.title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Black)
                 }
-            } else {
-                Text(event.title, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Black)
             }
-            Text(timeFormat.format(Date(event.startUtc)), color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(top = 8.dp))
+            Text(
+                timeFormat.format(Date(event.startUtc)),
+                color = Color.White,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Black,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+            Text(statusLabel, color = SportsOrange, fontSize = 11.sp, fontWeight = FontWeight.Black)
+            Text(fullDate.replaceFirstChar { it.uppercase() }, color = Color.Gray, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+            if (event.venue.isNotBlank()) Text(event.venue, color = Color.LightGray, fontSize = 10.sp, modifier = Modifier.padding(top = 4.dp))
         }
-        Text("CANALES DISPONIBLES", color = Color.Gray, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        Text("DÓNDE VERLO", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Black)
         if (channels.isEmpty()) {
-            Text("No hay un canal deportivo asociado a este evento.", color = Color.Gray, fontSize = 11.sp)
+            Text("No hay canales disponibles para esta competición.", color = Color.Gray, fontSize = 11.sp)
         } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(channels, key = StreamItem::id) { channel ->
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(OrangeMain)
-                            .clickable { onPlay(channel) }.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(channel.name.uppercase(Locale.ROOT), color = Color.White, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
-                        Icon(Icons.Default.PlayArrow, contentDescription = "Reproducir ${channel.name}", tint = Color.White)
-                    }
+            channels.forEach { channel ->
+                Row(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(SportsOrange)
+                        .tvFocusAffordance(shape = RoundedCornerShape(12.dp))
+                        .clickable { onPlay(channel) }.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White)
+                    Text(channel.name.uppercase(Locale.ROOT), color = Color.White, fontWeight = FontWeight.Black, modifier = Modifier.weight(1f))
+                }
+            }
+        }
+        Text("POSICIONES", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Black)
+        if (standingsLoading) {
+            CircularProgressIndicator(color = SportsOrange, modifier = Modifier.size(24.dp))
+        } else if (standings.isNullOrEmpty()) {
+            Text("Tabla de posiciones no disponible.", color = Color.Gray, fontSize = 11.sp)
+        } else {
+            Row(Modifier.fillMaxWidth().background(Color(0xFF20170F)).padding(8.dp)) {
+                Text("#", color = SportsOrange, modifier = Modifier.width(24.dp))
+                Text("Equipo", color = SportsOrange, modifier = Modifier.weight(1f))
+                Text("PJ", color = SportsOrange, modifier = Modifier.width(32.dp))
+                Text("DG", color = SportsOrange, modifier = Modifier.width(36.dp))
+                Text("Pts", color = SportsOrange, modifier = Modifier.width(36.dp))
+            }
+            standings.orEmpty().forEach { row ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(row.rank, color = Color.Gray, modifier = Modifier.width(24.dp))
+                    if (row.logo.isNotBlank()) AsyncImage(row.logo, contentDescription = row.team, modifier = Modifier.size(18.dp))
+                    Text(row.team, color = Color.White, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 4.dp))
+                    Text(row.played, color = Color.LightGray, modifier = Modifier.width(32.dp))
+                    Text(row.difference, color = Color.LightGray, modifier = Modifier.width(36.dp))
+                    Text(row.points, color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.width(36.dp))
                 }
             }
         }

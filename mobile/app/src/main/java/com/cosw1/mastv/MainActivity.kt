@@ -449,7 +449,10 @@ class MainActivity : ComponentActivity() {
 
 suspend fun fetchText(urlStr: String, timeoutMs: Int = 12000): String = withContext(Dispatchers.IO) {
     val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-        setRequestProperty("User-Agent", "IPTVSmartersPlayer/1.0")
+        setRequestProperty(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        )
         connectTimeout = timeoutMs
         readTimeout = timeoutMs
     }
