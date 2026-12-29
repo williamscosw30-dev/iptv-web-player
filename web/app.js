@@ -794,9 +794,22 @@ function playLive(ch) {
         v.play().catch(() => { badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible'; });
     }
 }
-let sportsMatches = [], sportsSub = "horario", selectedDayOffset = 0;
+let sportsMatches = [], sportsSub = "horario", selectedDayOffset = 0, sportsAvailableChannels = [];
 const reminderStorageKey = "iptv_sports_reminders";
 const reminderTimers = new Map();
+const sportsScheduleCache = new Map();
+const sportsStandingsCache = new Map();
+let sportDetailTimer = null;
+const sportsLeagues = [
+    ["soccer/eng.1", "England"], ["soccer/esp.1", "Spain"], ["soccer/ita.1", "Italy"],
+    ["soccer/ger.1", "Germany"], ["soccer/fra.1", "France"], ["soccer/por.1", "Portugal"],
+    ["soccer/eng.2", "England"], ["soccer/uefa.champions", "Europe"],
+    ["soccer/conmebol.libertadores", "South America"], ["soccer/conmebol.sudamericana", "South America"],
+    ["soccer/arg.1", "Argentina"], ["soccer/bra.1", "Brazil"], ["soccer/col.1", "Colombia"],
+    ["soccer/chi.1", "Chile"], ["soccer/uru.1", "Uruguay"], ["soccer/ecu.1", "Ecuador"], ["soccer/per.1", "Peru"],
+    ["basketball/nba", "USA"], ["basketball/euroleague", "Europe"], ["basketball/bra.1", "Brazil"],
+    ["football/nfl", "USA"], ["mma/ufc", "International"]
+].map(([path, country]) => ({ path, country }));
 
 function escapeHtml(value) {
     return String(value ?? "").replace(/[&<>"']/g, char => ({
@@ -862,50 +875,63 @@ async function fetchChannelEpg(channel) {
     return fallback?.epg_listings || [];
 }
 
-async function fetchEspnSchedules(channels) {
-    const leagues = [
-        "soccer/eng.1", "soccer/esp.1", "soccer/ita.1", "soccer/ger.1",
-        "soccer/fra.1", "soccer/uefa.champions", "soccer/uefa.europa", "soccer/usa.1",
-        "basketball/nba", "football/nfl", "hockey/nhl", "baseball/mlb"
-    ];
-    const today = new Date();
-    const date = `${today.getFullYear()}${String(today.getMonth() + 1).padStart(2, "0")}${String(today.getDate()).padStart(2, "0")}`;
-    let failedRequests = 0;
-    const groups = await Promise.all(leagues.map(async leaguePath => {
+async function fetchEspnSchedules() {
+    const dates = Array.from({ length: 7 }, (_, offset) => {
+        const day = new Date();
+        day.setHours(0, 0, 0, 0);
+        day.setDate(day.getDate() + offset);
+        return `${day.getFullYear()}${String(day.getMonth() + 1).padStart(2, "0")}${String(day.getDate()).padStart(2, "0")}`;
+    });
+    const missingDates = dates.filter(date => !sportsScheduleCache.has(date));
+    const requests = missingDates.flatMap(date => sportsLeagues.map(league => ({ date, league })));
+    const results = await mapWithConcurrency(requests, 8, async ({ date, league }) => {
+        let timeout;
         try {
-            const response = await fetch(`sports.php?league=${encodeURIComponent(leaguePath)}&date=${date}`);
+            const controller = new AbortController();
+            timeout = setTimeout(() => controller.abort(), 12000);
+            const response = await fetch(`sports.php?league=${encodeURIComponent(league.path)}&date=${date}`, { signal: controller.signal });
             if (!response.ok) throw new Error(`ESPN HTTP ${response.status}`);
             const payload = await response.json();
-            const league = payload.leagues?.[0]?.name || leaguePath.split("/")[1];
-            const channel = channels.find(item => (item.name || "").toLowerCase().includes(league.toLowerCase())) || null;
-            return (payload.events || []).map(event => {
+            const competitionName = payload.leagues?.[0]?.name || league.path.split("/")[1];
+            return { date, events: (payload.events || []).map(event => {
                 const start = Date.parse(event.date);
                 if (!Number.isFinite(start)) return null;
-                const competitors = event.competitions?.[0]?.competitors || [];
-                const names = competitors.map(item => item.team?.displayName).filter(Boolean);
-                const title = names.length >= 2 ? `${names[0]} vs ${names[1]}` : event.name;
+                const competition = event.competitions?.[0] || {};
+                const competitors = competition.competitors || [];
+                const home = competitors.find(item => item.homeAway === "home") || competitors[0];
+                const away = competitors.find(item => item.homeAway === "away") || competitors[1];
+                const homeTeam = home?.team?.displayName || home?.athlete?.displayName || home?.displayName || "";
+                const awayTeam = away?.team?.displayName || away?.athlete?.displayName || away?.displayName || "";
+                const title = homeTeam && awayTeam ? `${homeTeam} vs ${awayTeam}` : event.name;
                 if (!title) return null;
+                const venue = competition.venue;
                 return {
-                    id: `espn:${event.id}`,
-                    ch: channel,
-                    title,
-                    league,
-                    start,
-                    end: NaN,
-                    logo: channel?.stream_icon || ""
+                    id: `espn:${event.id}`, ch: null, title, league: competitionName, leaguePath: league.path,
+                    country: league.country, homeTeam, awayTeam,
+                    homeLogo: home?.team?.logo || home?.athlete?.logo || home?.logo || "",
+                    awayLogo: away?.team?.logo || away?.athlete?.logo || away?.logo || "",
+                    leagueLogo: payload.leagues?.[0]?.logos?.[0]?.href || "",
+                    start, end: NaN, state: event.status?.type?.state || "",
+                    round: competition.notes?.[0]?.headline || event.week?.text || "",
+                    venue: [venue?.fullName, venue?.address?.city].filter(Boolean).join(" · ")
                 };
-            }).filter(Boolean);
+            }).filter(Boolean) };
         } catch (error) {
-            failedRequests++;
-            console.warn(`ESPN schedule request failed for ${leaguePath}`, error);
-            return [];
+            console.warn(`ESPN schedule request failed for ${league.path} ${date}`, error);
+            return { date, events: [] };
+        } finally {
+            clearTimeout(timeout);
         }
-    }));
-    const events = groups.flat();
-    if (!events.length && failedRequests === leagues.length) {
-        throw new Error("No se pudo obtener la programación desde ESPN");
-    }
-    return events;
+    });
+    const byDate = new Map();
+    results.forEach(result => {
+        if (!byDate.has(result.date)) byDate.set(result.date, []);
+        byDate.get(result.date).push(...result.events);
+    });
+    byDate.forEach((events, date) => sportsScheduleCache.set(date,
+        [...new Map(events.map(event => [event.id, event])).values()].sort((a, b) => a.start - b.start)));
+    return [...new Map(dates.flatMap(date => sportsScheduleCache.get(date) || [])
+        .map(event => [event.id, event])).values()].sort((a, b) => a.start - b.start);
 }
 
 async function mapWithConcurrency(items, concurrency, callback) {
@@ -928,36 +954,29 @@ async function initPartidos() {
         try {
             const cats = await callApi({ action: "get_live_categories" });
             if (!Array.isArray(cats)) throw new Error(cats?.error || "No se pudieron cargar las categorías deportivas");
-            const sportCats = cats.filter(c => /evento|deport|sport|futbol|football|soccer|espn|fox|liga|nba|nfl|uefa|bein/i.test(c.category_name || ""));
+            const sportCats = cats.filter(c => /evento|deport|sport|futbol|football|soccer|espn|fox|liga|nba|nfl|uefa|bein|tyc|win|goltv|tnt/i.test(c.category_name || ""));
             channelGroups = await Promise.all(sportCats.map(async category => {
-                const list = await callApi({ action: "get_live_streams", category_id: category.category_id });
-                if (!Array.isArray(list)) throw new Error(list?.error || `No se pudieron cargar los canales de ${category.category_name}`);
-                return list.map(channel => ({ ...channel, _cat: category.category_name }));
+                try {
+                    const list = await callApi({ action: "get_live_streams", category_id: category.category_id });
+                    if (!Array.isArray(list)) throw new Error(list?.error || `No se pudieron cargar los canales de ${category.category_name}`);
+                    return list.map(channel => ({ ...channel, _cat: category.category_name }));
+                } catch (error) {
+                    console.warn(`Xtream channel lookup failed for ${category.category_name}`, error);
+                    return [];
+                }
             }));
         } catch (error) {
             console.warn("Xtream sports channel lookup failed; trying ESPN", error);
         }
-        const channels = channelGroups.flat();
-        let schedules = [];
-        if (channels.length) {
-            schedules = (await mapWithConcurrency(channels, 6, async channel => {
-                try {
-                    const listings = await fetchChannelEpg(channel);
-                    return parseSportEvents(channel, listings);
-                } catch (error) {
-                    console.warn(`Xtream EPG lookup failed for ${channel.name}`, error);
-                    return [];
-                }
-            })).flat();
-        }
-        sportsMatches = (schedules.length ? schedules : await fetchEspnSchedules(channels))
-            .sort((a, b) => a.start - b.start);
+        const channels = [...channelGroups.flat(), ...liveChannels];
+        sportsAvailableChannels = [...new Map(channels.map(channel => [String(channel.stream_id ?? channel.id), channel])).values()];
+        sportsMatches = await fetchEspnSchedules();
         scheduleReminderNotifications();
         buildDaysBar();
         tabCache.sportsInitialized = true;
         renderSportsView();
     } catch (error) {
-        box.innerHTML = `<div class="text-center text-zinc-400 text-xs py-8"><p>${escapeHtml(error.message || "No se pudo cargar la programación")}</p><button onclick="initPartidos()" class="mt-3 rounded-lg bg-[#ff5e00] px-4 py-2 font-bold text-white">Reintentar</button></div>`;
+        box.innerHTML = `<div class="text-center text-zinc-400 text-xs py-8"><p>${escapeHtml(error.message || "No hay partidos disponibles en los próximos 7 días")}</p><button onclick="initPartidos()" class="mt-3 rounded-lg bg-[#FF6B00] px-4 py-2 font-bold text-white">Reintentar</button></div>`;
     }
 }
 
@@ -966,7 +985,7 @@ function switchSportsSub(sub) {
     ["horario", "ligas", "dias"].forEach(t => {
         const el = document.getElementById("sp-tab-" + t);
         const active = t === sub;
-        el.className = active ? "pb-2.5 border-b-2 border-[#ff5e00] text-[#ff5e00]" : "pb-2.5 border-b-2 border-transparent text-zinc-400";
+        el.className = active ? "pb-2.5 border-b-2 border-[#FF6B00] text-[#FF6B00]" : "pb-2.5 border-b-2 border-transparent text-zinc-400";
     });
     document.getElementById("sports-days-bar").classList.toggle("hidden", sub !== "dias");
     renderSportsView();
@@ -983,7 +1002,7 @@ function buildDaysBar() {
         const label = i === 0 ? "Hoy" : (i === 1 ? "Mañana" : daysNames[d.getDay()]);
         const dateStr = String(d.getDate()).padStart(2, "0") + "/" + String(d.getMonth() + 1).padStart(2, "0");
         const btn = document.createElement("button");
-        btn.className = `px-3.5 py-2 rounded-xl border text-center shrink-0 transition ${i === selectedDayOffset ? "bg-[#ff5e00] border-[#ff5e00] text-white shadow-lg shadow-orange-950/40" : "bg-[#141414] border-zinc-800 text-zinc-400"}`;
+        btn.className = `px-3.5 py-2 rounded-xl border text-center shrink-0 transition ${i === selectedDayOffset ? "bg-[#FF6B00] border-[#FF6B00] text-white shadow-lg shadow-orange-950/40" : "bg-[#141414] border-zinc-800 text-zinc-400"}`;
         btn.innerHTML = `<span class="block text-xs font-extrabold">${label}</span><span class="block text-[10px] opacity-80">${dateStr}</span>`;
         btn.onclick = () => { selectedDayOffset = i; buildDaysBar(); renderSportsView(); };
         bar.appendChild(btn);
@@ -1028,7 +1047,7 @@ async function toggleSportReminder(index, button) {
         }
     }
     localStorage.setItem(reminderStorageKey, JSON.stringify([...reminders]));
-    button.classList.toggle("text-[#ff5e00]", reminders.has(eventId));
+    button.classList.toggle("text-[#FF6B00]", reminders.has(eventId));
     button.classList.toggle("text-zinc-500", !reminders.has(eventId));
     button.setAttribute("aria-pressed", String(reminders.has(eventId)));
     button.title = reminders.has(eventId) ? "Desactivar recordatorio" : "Activar recordatorio";
@@ -1050,47 +1069,37 @@ function selectedSportsDateKey() {
 function matchRowHtml(event, reminders) {
     const reminded = reminders.has(event.id);
     const now = Date.now();
-    const isLive = Number.isFinite(event.end) && event.start <= now && event.end > now;
-    const isFinished = Number.isFinite(event.end) && event.end <= now;
-    const badge = isLive
-        ? `<span class="bg-emerald-950 text-emerald-400 border border-emerald-800/60 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">EN VIVO ${Math.max(1, Math.floor((now - event.start) / 60000))}'</span>`
-        : isFinished
-            ? `<span class="text-zinc-500 text-[10px] font-bold">Finalizado</span>`
-            : (() => {
-                const today = new Date();
-                const eventDate = new Date(event.start);
-                const tomorrow = new Date(today);
-                tomorrow.setDate(today.getDate() + 1);
-                const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-                const time = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" }).format(event.start);
-                const dayLabel = sameDay(eventDate, today) ? "Hoy" : sameDay(eventDate, tomorrow) ? "Mañana" : new Intl.DateTimeFormat("es-ES", { weekday: "short", day: "2-digit", month: "2-digit" }).format(event.start);
-                return `<span class="text-[#ff5e00] text-[10px] font-bold">${dayLabel} ${time}</span>`;
-            })();
-    const matchup = event.title.split(/\s+(?:vs\.?|v\.?|contra|[-–—])\s+/i);
+    const isLive = event.state === "in" || (Number.isFinite(event.end) && event.start <= now && event.end > now);
+    const isFinished = event.state === "post" || (Number.isFinite(event.end) && event.end <= now);
+    const eventDate = new Date(event.start);
+    const today = new Date();
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    const dayLabel = sameDay(eventDate, today) ? "Hoy" : sameDay(eventDate, tomorrow) ? "Mañana" : new Intl.DateTimeFormat("es-ES", { day: "2-digit", month: "2-digit" }).format(eventDate);
+    const time = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" }).format(eventDate);
     const eventIndex = sportsMatches.indexOf(event);
-    const center = matchup.length > 1
+    const homeLogo = event.homeLogo ? `<img src="${escapeHtml(event.homeLogo)}" alt="" onerror="this.style.display='none'" class="w-7 h-7 object-contain shrink-0">` : "";
+    const awayLogo = event.awayLogo ? `<img src="${escapeHtml(event.awayLogo)}" alt="" onerror="this.style.display='none'" class="w-7 h-7 object-contain shrink-0">` : "";
+    const center = event.homeTeam && event.awayTeam
         ? `<div class="flex items-center justify-center gap-2 text-xs font-bold text-white min-w-0">
-             <span class="w-7 h-7 rounded-full bg-zinc-800 border border-zinc-700 flex items-center justify-center text-[9px] text-zinc-300 shrink-0">${escapeHtml(matchup[0].trim().slice(0, 2).toUpperCase())}</span>
-             <span class="truncate">${escapeHtml(matchup[0])}</span>
-             <span class="text-zinc-500 text-[10px] shrink-0">vs</span>
-             <span class="truncate">${escapeHtml(matchup.slice(1).join(" vs "))}</span>
-             <span class="w-7 h-7 rounded-full bg-zinc-800 border border-zinc-700 flex items-center justify-center text-[9px] text-zinc-300 shrink-0">${escapeHtml(matchup[1].trim().slice(0, 2).toUpperCase())}</span>
-           </div>`
-        : `<div class="flex items-center justify-center gap-2 text-xs font-extrabold text-white min-w-0">
-             ${event.logo ? `<img src="${escapeHtml(event.logo)}" alt="" onerror="this.style.display='none'" class="w-7 h-7 object-contain rounded-full shrink-0">` : ""}
-             <span class="truncate">${escapeHtml(event.title)}</span>
-           </div>`;
+            ${homeLogo}<span class="truncate">${escapeHtml(event.homeTeam)}</span>
+            <span class="text-zinc-500 text-[10px] shrink-0">vs</span>
+            ${awayLogo}<span class="truncate">${escapeHtml(event.awayTeam)}</span>
+          </div>`
+        : `<div class="truncate text-xs font-extrabold text-white">${escapeHtml(event.title)}</div>`;
     return `
       <div class="py-3 px-1 flex items-center justify-between gap-2 hover:bg-zinc-900/60 transition">
         <button type="button" onclick="openSportDetail(${eventIndex})" class="flex-1 flex items-center gap-2 min-w-0 text-left">
-          <div class="w-16 text-center shrink-0">${badge}</div>
+          <div class="w-14 text-center shrink-0"><span class="block text-[9px] font-bold text-zinc-400">${dayLabel}</span><span class="block text-[11px] font-black text-[#FF6B00]">${time}</span></div>
           <div class="flex-1 text-center min-w-0">
             ${center}
-            <span class="block text-[10px] text-zinc-500 mt-0.5 truncate">${escapeHtml(event.league)} · ${escapeHtml(event.ch?.name || "ESPN")}</span>
+            <span class="block text-[10px] text-zinc-500 mt-0.5 truncate">${escapeHtml(event.country)} · ${escapeHtml(event.league)}</span>
+            ${isLive ? '<span class="text-[9px] font-black text-emerald-400">EN VIVO</span>' : isFinished ? '<span class="text-[9px] font-bold text-zinc-500">Finalizado</span>' : ""}
           </div>
         </button>
-        <button type="button" onclick="toggleSportReminder(${eventIndex},this)" aria-label="Recordatorio de ${escapeHtml(event.title)}" aria-pressed="${reminded}" title="${reminded ? "Desactivar" : "Activar"} recordatorio" class="w-8 h-8 text-center ${reminded ? "text-[#ff5e00]" : "text-zinc-500"} hover:text-[#ff5e00] shrink-0"><i class="fa-regular fa-bell"></i></button>
-        <button type="button" onclick="openSportMatch(${eventIndex})" aria-label="Reproducir ${escapeHtml(event.title)}" class="w-8 h-8 rounded-full bg-[#ff5e00] text-white flex items-center justify-center shrink-0 shadow shadow-orange-950/50">
+        <button type="button" onclick="toggleSportReminder(${eventIndex},this)" aria-label="Recordatorio de ${escapeHtml(event.title)}" aria-pressed="${reminded}" title="${reminded ? "Desactivar" : "Activar"} recordatorio" class="w-8 h-8 text-center ${reminded ? "text-[#FF6B00]" : "text-zinc-500"} hover:text-[#FF6B00] shrink-0"><i class="fa-regular fa-bell"></i></button>
+        <button type="button" onclick="openSportMatch(${eventIndex})" aria-label="Reproducir ${escapeHtml(event.title)}" class="w-8 h-8 rounded-full bg-[#FF6B00] text-white flex items-center justify-center shrink-0 shadow shadow-orange-950/50">
             <svg class="w-3.5 h-3.5 ml-0.5" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
         </button>
       </div>`;
@@ -1099,46 +1108,155 @@ function matchRowHtml(event, reminders) {
 function openSportMatch(eventIndex) {
     const found = sportsMatches[eventIndex];
     if (!found) return;
-    if (found.ch) { switchTab("vivo"); playLive(found.ch); }
+    const channel = channelsForSportEvent(found)[0] || found.ch;
+    if (channel) { switchTab("vivo"); playLive(channel); }
     else openSportDetail(eventIndex);
 }
 
 function channelsForSportEvent(event) {
-    const titleKey = String(event.title).toLowerCase().replace(/\s+/g, " ").trim();
-    const matches = sportsMatches.filter(match =>
-        String(match.title).toLowerCase().replace(/\s+/g, " ").trim() === titleKey &&
-        Math.abs(match.start - event.start) < 3600000
-    );
+    const keywords = event.leaguePath?.startsWith("basketball/")
+        ? ["espn", "nba tv", "eventos", "fox sports"]
+        : event.leaguePath === "football/nfl"
+            ? ["espn", "nfl", "eventos", "fox sports"]
+            : event.leaguePath === "mma/ufc"
+                ? ["ufc", "espn", "eventos"]
+                : event.country === "Argentina"
+                    ? ["espn", "d sports", "dsports", "fox sports", "tyc", "tnt sports", "eventos"]
+                    : event.country === "Colombia"
+                        ? ["espn", "d sports", "dsports", "win sports", "eventos"]
+                        : ["espn", "d sports", "dsports", "fox sports", "tnt sports", "tyc", "win sports", "goltv", "bein", "eventos"];
     const channels = new Map();
-    if (event.ch) channels.set(String(event.ch.stream_id), event.ch);
-    matches.forEach(match => {
-        if (match.ch) channels.set(String(match.ch.stream_id), match.ch);
+    [...sportsAvailableChannels, ...liveChannels, ...(event.ch ? [event.ch] : [])].forEach(channel => {
+        const name = String(channel.name || "").toLowerCase();
+        if (!keywords.some(keyword => name.includes(keyword))) return;
+        channels.set(String(channel.stream_id ?? channel.id), channel);
     });
     return [...channels.values()];
 }
 
-function openSportDetail(eventIndex) {
+function sportStatusText(event, now = Date.now()) {
+    const minutes = Math.max(0, Math.floor((event.start - now) / 60000));
+    return event.state === "in" ? "EN VIVO" : event.state === "post" ? "Finalizado"
+        : minutes >= 1440 ? `Empieza en ${Math.ceil(minutes / 1440)} días` : `Empieza en ${minutes} min`;
+}
+
+function renderSportDetail(eventIndex, standings = null) {
     const event = sportsMatches[eventIndex];
     if (!event) return;
     const channels = channelsForSportEvent(event);
     document.getElementById("modal-title").textContent = event.title;
+    const teams = [event.homeTeam, event.awayTeam];
+    const time = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" }).format(event.start);
+    const dateLabel = new Intl.DateTimeFormat("es-ES", { weekday: "long", day: "numeric", month: "long" }).format(event.start);
+    const now = Date.now();
+    const status = sportStatusText(event, now);
+    const matchup = teams[0] && teams[1] ? `
+        <div class="flex items-center justify-around gap-3">
+          <div class="min-w-0 flex-1">${event.homeLogo ? `<img src="${escapeHtml(event.homeLogo)}" alt="" class="mx-auto h-12 w-12 object-contain" onerror="this.style.display='none'">` : ""}
+            <p class="mt-2 truncate text-sm font-black text-white">${escapeHtml(teams[0])}</p></div>
+          <span class="text-xs font-bold text-zinc-500">VS</span>
+          <div class="min-w-0 flex-1">${event.awayLogo ? `<img src="${escapeHtml(event.awayLogo)}" alt="" class="mx-auto h-12 w-12 object-contain" onerror="this.style.display='none'">` : ""}
+            <p class="mt-2 truncate text-sm font-black text-white">${escapeHtml(teams[1])}</p></div>
+        </div>` : `<p class="text-lg font-black text-white">${escapeHtml(event.title)}</p>`;
+    const channelsHtml = channels.length ? channels.map((channel, channelIndex) => `
+        <button type="button" onclick="playSportChannel(${eventIndex},${channelIndex})" class="rounded-xl bg-[#FF6B00] hover:bg-[#F56A00] px-3 py-3 text-left text-xs font-black text-white flex items-center justify-between">
+          <span>▶ ${escapeHtml(channel.name)}</span>
+        </button>`).join("") : '<p class="text-xs text-zinc-500">No hay canales disponibles para esta competición.</p>';
+    const rows = standings === null ? '<p class="px-2 py-3 text-xs text-zinc-500">Cargando posiciones...</p>' : standings.length ? standings.map((row, index) => `
+        <div class="grid grid-cols-[24px_minmax(0,1fr)_36px_40px_38px] items-center gap-1 border-t border-zinc-800 px-2 py-2 text-[10px]">
+          <span class="text-zinc-500">${escapeHtml(row.rank || String(index + 1))}</span>
+          <span class="flex min-w-0 items-center gap-2 text-white">${row.logo ? `<img src="${escapeHtml(row.logo)}" alt="" class="h-5 w-5 object-contain" onerror="this.style.display='none'">` : ""}<span class="truncate">${escapeHtml(row.team)}</span></span>
+          <span class="text-center text-zinc-400">${escapeHtml(row.played)}</span>
+          <span class="text-center text-zinc-400">${escapeHtml(row.difference)}</span>
+          <span class="text-center font-bold text-white">${escapeHtml(row.points)}</span>
+        </div>`).join("") : '<p class="px-2 py-3 text-xs text-zinc-500">Tabla de posiciones no disponible.</p>';
     document.getElementById("modal-body").innerHTML = `
       <div class="space-y-4">
-        <div class="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4">
-          <p class="text-[10px] font-black uppercase tracking-widest text-[#ff5e00]">${escapeHtml(event.league)}</p>
-          <p class="mt-2 text-lg font-black text-white">${escapeHtml(event.title)}</p>
+        <div class="flex items-center gap-2 rounded-xl bg-[#FF6B00] px-3 py-2">
+          <button type="button" onclick="closeMediaModal()" aria-label="Volver" class="rounded-full p-2 text-white hover:bg-black/15"><i class="fa-solid fa-arrow-left"></i></button>
+          <p class="text-xs font-black text-white">${escapeHtml(event.country)} • ${escapeHtml(event.league)}${event.round ? ` - ${escapeHtml(event.round)}` : ""}</p>
+        </div>
+        <div class="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 text-center">
+          ${matchup}
+          <p class="mt-3 text-2xl font-black text-white">${time}</p>
+          <p id="sport-detail-status" class="text-xs font-black text-[#FF6B00]">${escapeHtml(status)}</p>
+          <p class="mt-1 text-[11px] capitalize text-zinc-400">${escapeHtml(dateLabel)}</p>
+          ${event.venue ? `<p class="mt-1 text-[11px] text-zinc-400">${escapeHtml(event.venue)}</p>` : ""}
         </div>
         <div>
           <h4 class="mb-2 text-xs font-black uppercase tracking-wide text-zinc-300">DÓNDE VERLO</h4>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            ${channels.map((channel, channelIndex) => `
-              <button type="button" onclick="playSportChannel(${eventIndex},${channelIndex})" class="rounded-xl bg-[#ff5e00] hover:bg-orange-500 px-3 py-3 text-left text-xs font-black text-white flex items-center justify-between">
-                <span>${escapeHtml(channel.name)}</span><i class="fa-solid fa-play"></i>
-              </button>`).join("") || '<p class="text-xs text-zinc-500">No hay un canal deportivo asociado a este evento.</p>'}
+          <div class="grid grid-cols-1 gap-2">${channelsHtml}</div>
+        </div>
+        <div>
+          <h4 class="mb-2 text-xs font-black uppercase tracking-wide text-zinc-300">POSICIONES</h4>
+          <div class="overflow-hidden rounded-xl border border-zinc-800 bg-[#111]">
+            <div class="grid grid-cols-[24px_minmax(0,1fr)_36px_40px_38px] gap-1 bg-[#20170F] px-2 py-2 text-[9px] font-black text-[#FF6B00]"><span>#</span><span>Equipo</span><span class="text-center">PJ</span><span class="text-center">DG</span><span class="text-center">Pts</span></div>
+            ${rows}
           </div>
         </div>
       </div>`;
     document.getElementById("media-modal").classList.remove("hidden");
+}
+
+async function fetchSportStandings(event) {
+    if (sportsStandingsCache.has(event.leaguePath)) return sportsStandingsCache.get(event.leaguePath);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    let payload;
+    try {
+        const response = await fetch(`sports.php?league=${encodeURIComponent(event.leaguePath)}&mode=standings`, { signal: controller.signal });
+        if (!response.ok) throw new Error(`ESPN standings HTTP ${response.status}`);
+        payload = await response.json();
+    } finally {
+        clearTimeout(timeout);
+    }
+    const groups = payload.children || [];
+    const entries = [...(payload.standings?.entries || []), ...groups.flatMap(group => group.standings?.entries || [])];
+    const uniqueEntries = [...new Map(entries.map((entry, index) => [
+        entry.team?.id || entry.team?.displayName || `standing-${index}`,
+        entry
+    ])).values()];
+    const standings = uniqueEntries.map((entry, index) => {
+        const stats = entry.stats || [];
+        const stat = (...names) => {
+            const found = stats.find(item => names.some(name => name.toLowerCase() === String(item.name || item.abbreviation || "").toLowerCase()));
+            return found?.displayValue ?? (found?.value == null ? "—" : String(found.value));
+        };
+        return {
+            rank: stat("rank", "playoffSeed") === "—" ? String(index + 1) : stat("rank", "playoffSeed"),
+            team: entry.team?.displayName || entry.team?.name || "",
+            logo: entry.team?.logos?.[0]?.href || entry.team?.logo || "",
+            played: stat("gamesPlayed", "GP"),
+            difference: stat("pointDifferential", "DIFF"),
+            points: stat("points", "PTS")
+        };
+    }).filter(row => row.team);
+    sportsStandingsCache.set(event.leaguePath, standings);
+    return standings;
+}
+
+async function openSportDetail(eventIndex) {
+    const event = sportsMatches[eventIndex];
+    if (!event) return;
+    if (sportDetailTimer) clearInterval(sportDetailTimer);
+    window.activeSportDetailId = event.id;
+    renderSportDetail(eventIndex);
+    sportDetailTimer = setInterval(() => {
+        if (window.activeSportDetailId !== event.id) return;
+        const badge = document.getElementById("sport-detail-status");
+        if (badge) badge.textContent = sportStatusText(event);
+    }, 30000);
+    try {
+        const standings = await fetchSportStandings(event);
+        if (window.activeSportDetailId === event.id && !document.getElementById("media-modal").classList.contains("hidden")) {
+            renderSportDetail(eventIndex, standings);
+        }
+    } catch (error) {
+        console.warn(`ESPN standings request failed for ${event.leaguePath}`, error);
+        if (window.activeSportDetailId === event.id && !document.getElementById("media-modal").classList.contains("hidden")) {
+            renderSportDetail(eventIndex, []);
+        }
+    }
 }
 
 function playSportChannel(eventIndex, channelIndex) {
@@ -1153,27 +1271,30 @@ function playSportChannel(eventIndex, channelIndex) {
 
 function renderSportsView() {
     const box = document.getElementById("sports-channels");
-    if (!sportsMatches.length) { box.innerHTML = "<p class=\"text-center text-zinc-500 text-xs py-8\">El servidor no publica horarios deportivos para los canales disponibles.</p>"; return; }
+    if (!sportsMatches.length) {
+        box.innerHTML = '<div class="flex flex-col items-center justify-center py-12 text-zinc-500"><i class="fa-regular fa-calendar text-3xl mb-3"></i><p class="text-xs">No hay partidos disponibles en los próximos 7 días</p></div>';
+        return;
+    }
     const reminders = new Set(readSportReminders());
     if (sportsSub === "ligas") {
         const groups = {};
-        sportsMatches.forEach(m => { (groups[m.league] = groups[m.league] || []).push(m); });
+        const todayEvents = sportsMatches.filter(event => eventDateKey(event.start) === selectedSportsDateKey());
+        todayEvents.forEach(m => { (groups[m.league] = groups[m.league] || []).push(m); });
+        if (!todayEvents.length) {
+            box.innerHTML = '<div class="flex flex-col items-center justify-center py-12 text-zinc-500"><i class="fa-regular fa-calendar text-3xl mb-3"></i><p class="text-xs">No hay partidos este día</p></div>';
+            return;
+        }
         box.innerHTML = Object.entries(groups).map(([lg, items], idx) => {
-            const liveCount = items.filter(item =>
-                Number.isFinite(item.end) && item.start <= Date.now() && item.end > Date.now()
-            ).length;
             return `
             <div class="py-2 border-none">
-              <div role="button" tabindex="0" onclick="document.getElementById('lg-body-${idx}').classList.toggle('hidden')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}" class="bg-[#18110c] border border-[#ff5e00]/60 rounded-2xl px-3.5 py-3 flex items-center justify-between cursor-pointer">
+              <div role="button" tabindex="0" onclick="document.getElementById('lg-body-${idx}').classList.toggle('hidden')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}" class="bg-[#18110c] border border-[#FF6B00]/60 rounded-2xl px-3.5 py-3 flex items-center justify-between cursor-pointer">
                 <div class="flex items-center gap-2.5 min-w-0">
-                  <span class="w-7 h-7 rounded-full bg-white text-black flex items-center justify-center text-xs shrink-0">⚽</span>
-                  <span class="font-extrabold text-xs text-white truncate">${escapeHtml(lg)}</span>
+                  ${items[0].leagueLogo ? `<img src="${escapeHtml(items[0].leagueLogo)}" alt="" class="w-7 h-7 object-contain shrink-0" onerror="this.style.display='none'">` : '<span class="w-7 h-7 rounded-full bg-zinc-800 text-[#FF6B00] flex items-center justify-center text-xs shrink-0">⚽</span>'}
+                  <span class="min-w-0"><span class="block font-extrabold text-xs text-white truncate">${escapeHtml(lg)}</span><span class="block text-[9px] text-zinc-500">${escapeHtml(items[0].country)}</span></span>
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
-                  ${liveCount > 0
-                    ? `<span class="rounded-full bg-emerald-950 px-2 py-1 text-[9px] font-black text-emerald-400">${liveCount} EN VIVO</span>`
-                    : `<span class="text-zinc-400 text-[9px] font-bold">${items.length} EVENTOS</span>`}
-                  <span class="text-[#ff5e00] text-xs">▼</span>
+                  <span class="rounded-full bg-[#FF6B00] px-2 py-1 text-[10px] font-black text-white">${items.length}</span>
+                  <span class="text-[#FF6B00] text-xs">▼</span>
                 </div>
               </div>
               <div id="lg-body-${idx}" class="divide-y divide-zinc-900 mt-1">${items.sort((a, b) => a.start - b.start).map(event => matchRowHtml(event, reminders)).join("")}</div>
@@ -1184,7 +1305,7 @@ function renderSportsView() {
         const events = sportsMatches.filter(event => eventDateKey(event.start) === dayKey);
         box.innerHTML = events.length
             ? events.sort((a, b) => a.start - b.start).map(event => matchRowHtml(event, reminders)).join("")
-            : "<p class=\"text-center text-zinc-500 text-xs py-8\">No hay partidos este día</p>";
+            : '<div class="flex flex-col items-center justify-center py-12 text-zinc-500"><i class="fa-regular fa-calendar text-3xl mb-3"></i><p class="text-xs">No hay partidos este día</p></div>';
     } else {
         box.innerHTML = [...sportsMatches].sort((a, b) => a.start - b.start).map(event => matchRowHtml(event, reminders)).join("");
     }
@@ -1298,6 +1419,11 @@ function toggleSeriesFullscreen() {
 }
 function closeMediaModal() {
     if (document.fullscreenElement) document.exitFullscreen();
+    if (sportDetailTimer) {
+        clearInterval(sportDetailTimer);
+        sportDetailTimer = null;
+    }
+    window.activeSportDetailId = null;
     document.getElementById('modal-body').innerHTML = '';
     document.getElementById('media-modal').classList.add('hidden');
     document.getElementById("app-screen").classList.remove("hidden");
