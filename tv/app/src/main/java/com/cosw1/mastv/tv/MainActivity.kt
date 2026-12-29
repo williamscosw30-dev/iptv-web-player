@@ -6,6 +6,8 @@ import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -13,11 +15,22 @@ import android.os.StatFs
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
+import android.util.Log
 import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -35,12 +48,15 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -53,6 +69,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowInsetsCompat
@@ -69,6 +86,7 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.TrackSelectionDialogBuilder
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -79,12 +97,19 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.net.URL
+import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.math.roundToInt
 
 val OrangeMain = Color(0xFFFF5500)
 val BgDark = Color(0xFF0D0D0D)
@@ -103,6 +128,249 @@ private fun isExcludedVodCategory(value: String): Boolean {
 }
 
 data class ServerOption(val name: String, val url: String)
+private data class SavedAccount(
+    val serverName: String,
+    val serverUrl: String,
+    val username: String,
+    val password: String,
+    val expDateMillis: Long?,
+)
+
+private enum class LoginErrorType { EXPIRED, OFFLINE, CREDENTIALS, SERVER }
+private data class LoginBannerError(val message: String, val type: LoginErrorType)
+private class HttpStatusException(val statusCode: Int) : IOException()
+private class InvalidPlayerResponseException : IOException()
+private class NoInternetException : IOException()
+
+private const val SAVED_ACCOUNTS_KEY = "saved_accounts_json"
+
+private fun parseXtreamExpirationMillis(raw: String?): Long? {
+    val value = raw?.trim()?.takeUnless { it.isEmpty() || it.equals("null", ignoreCase = true) } ?: return null
+    val seconds = value.toLongOrNull()
+    if (seconds != null) {
+        if (seconds == 0L) return null
+        return try {
+            Math.multiplyExact(seconds, 1000L)
+        } catch (_: ArithmeticException) {
+            throw InvalidPlayerResponseException()
+        }
+    }
+    listOf(
+        "dd/MM/yyyy HH:mm",
+        "dd/MM/yyyy",
+        "dd-MM-yyyy HH:mm",
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-dd",
+        "yyyy-MM-dd'T'HH:mm:ss",
+        "yyyy-MM-dd'T'HH:mm:ssXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+    ).forEach { pattern ->
+        val position = ParsePosition(0)
+        val parsed = SimpleDateFormat(pattern, Locale.getDefault()).apply { isLenient = false }
+            .parse(value, position)
+        if (parsed != null && position.index == value.length) return parsed.time
+    }
+    throw InvalidPlayerResponseException()
+}
+
+private fun formatExpiration(millis: Long): String =
+    SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(millis))
+
+private fun loginBannerError(error: Throwable, authenticationRequest: Boolean = false): LoginBannerError {
+    val causes = generateSequence(error) { it.cause }.toList()
+    val status = causes.filterIsInstance<HttpStatusException>().firstOrNull()?.statusCode
+    return when {
+        status == 401 || status == 403 || (authenticationRequest && status == 404) -> LoginBannerError(
+            "Usuario o contraseña incorrectos. Revisa tus datos e intenta nuevamente.",
+            LoginErrorType.CREDENTIALS,
+        )
+        (status?.let { it in 500..599 } == true) || causes.any { it is SocketTimeoutException } ->
+            LoginBannerError("El servidor no responde en este momento. Intenta más tarde.", LoginErrorType.SERVER)
+        causes.any { it is NoInternetException || it is UnknownHostException || it is ConnectException || it is NoRouteToHostException } ->
+            LoginBannerError(
+                "Sin conexión a internet. Verifica tu Wi-Fi o datos móviles e intenta de nuevo.",
+                LoginErrorType.OFFLINE,
+            )
+        else -> LoginBannerError("El servidor no responde en este momento. Intenta más tarde.", LoginErrorType.SERVER)
+    }
+}
+
+private fun hasInternetConnection(context: Context): Boolean {
+    val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    val network = connectivity.activeNetwork ?: return false
+    val capabilities = connectivity.getNetworkCapabilities(network) ?: return false
+    return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+        capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+}
+
+private fun loadSavedAccounts(prefs: android.content.SharedPreferences): List<SavedAccount> =
+    try {
+        val array = JSONArray(prefs.getString(SAVED_ACCOUNTS_KEY, "[]").orEmpty())
+        (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            SavedAccount(
+                serverName = item.optString("serverName"),
+                serverUrl = item.optString("serverUrl"),
+                username = item.optString("username"),
+                password = item.optString("password"),
+                expDateMillis = item.optLong("expDateMillis").takeIf { item.has("expDateMillis") && !item.isNull("expDateMillis") },
+            ).takeIf { it.serverUrl.isNotBlank() && it.username.isNotBlank() }
+        }
+    } catch (_: JSONException) {
+        Log.w("MASTV", "Ignoring malformed saved-account JSON")
+        emptyList()
+    }
+
+private fun persistSavedAccounts(prefs: android.content.SharedPreferences, accounts: List<SavedAccount>) {
+    val array = JSONArray()
+    accounts.forEach { account ->
+        array.put(JSONObject().apply {
+            put("serverName", account.serverName)
+            put("serverUrl", account.serverUrl)
+            put("username", account.username)
+            put("password", account.password)
+            put("expDateMillis", account.expDateMillis ?: JSONObject.NULL)
+        })
+    }
+    prefs.edit().putString(SAVED_ACCOUNTS_KEY, array.toString()).apply()
+}
+
+@Composable
+private fun LoginErrorBanner(error: LoginBannerError?) {
+    AnimatedVisibility(
+        visible = error != null,
+        enter = slideInVertically(
+            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+            initialOffsetY = { it / 3 },
+        ) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it / 3 }) + fadeOut(),
+    ) {
+        error?.let { banner ->
+            val icon = when (banner.type) {
+                LoginErrorType.EXPIRED -> Icons.Default.EventBusy
+                LoginErrorType.OFFLINE -> Icons.Default.WifiOff
+                LoginErrorType.CREDENTIALS -> Icons.Default.Lock
+                LoginErrorType.SERVER -> Icons.Default.ErrorOutline
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = Color(0x33FF3B30),
+                contentColor = Color.White,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, Color(0xFFFF5500)),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(icon, contentDescription = null, tint = Color(0xFFFF7043))
+                    Spacer(Modifier.width(10.dp))
+                    Text(banner.message, color = Color.White, fontSize = 13.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavedAccountsSection(
+    accounts: List<SavedAccount>,
+    onSelect: (SavedAccount) -> Unit,
+    onDelete: (SavedAccount) -> Unit,
+    onAdd: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().animateContentSize(),
+        horizontalAlignment = Alignment.Start,
+    ) {
+        Text("Cuentas guardadas", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+        Spacer(Modifier.height(10.dp))
+        if (accounts.isEmpty()) {
+            AddAccountCard(onClick = onAdd)
+        } else {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(vertical = 2.dp),
+            ) {
+                items(accounts, key = { "${it.serverUrl}|${it.username}" }) { account ->
+                    val active = account.expDateMillis == null || account.expDateMillis > System.currentTimeMillis()
+                    Card(
+                        modifier = Modifier.width(190.dp).height(116.dp).clickable { onSelect(account) },
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF191919)),
+                        border = BorderStroke(1.dp, Color(0xFF393939)),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxSize().padding(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box {
+                                Box(
+                                    modifier = Modifier.size(42.dp).clip(CircleShape).background(Color(0xFF292929)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(Icons.Default.Person, contentDescription = null, tint = OrangeMain)
+                                }
+                                Box(
+                                    modifier = Modifier.align(Alignment.BottomEnd).size(11.dp)
+                                        .background(if (active) Color(0xFF00E676) else Color(0xFFFF3B30), CircleShape)
+                                        .border(1.dp, Color(0xFF191919), CircleShape),
+                                )
+                            }
+                            Spacer(Modifier.width(9.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Cuenta", color = Color.LightGray, fontSize = 10.sp)
+                                AnimatedContent(
+                                    targetState = account.username,
+                                    transitionSpec = {
+                                        (fadeIn() + slideInVertically { it / 8 }) togetherWith fadeOut()
+                                    },
+                                    label = "saved-account-user",
+                                ) { value ->
+                                    Text(value, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1)
+                                }
+                                Spacer(Modifier.height(5.dp))
+                                Text(account.serverName, color = OrangeMain, fontSize = 10.sp, maxLines = 1)
+                            }
+                            IconButton(
+                                onClick = { onDelete(account) },
+                                modifier = Modifier.size(28.dp),
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Eliminar cuenta", tint = Color.LightGray, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+                item { AddAccountCard(onClick = onAdd) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddAccountCard(onClick: () -> Unit) {
+    Box(
+        modifier = Modifier.width(190.dp).height(116.dp).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.matchParentSize()) {
+            drawRoundRect(
+                color = OrangeMain,
+                cornerRadius = CornerRadius(14.dp.toPx()),
+                style = Stroke(
+                    width = 1.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8.dp.toPx(), 5.dp.toPx())),
+                ),
+            )
+        }
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(Icons.Default.Add, contentDescription = null, tint = OrangeMain)
+            Spacer(Modifier.height(4.dp))
+            Text("+ Agregar otra cuenta", color = Color.White, fontSize = 12.sp)
+        }
+    }
+}
+
 data class CategoryItem(val id: String, val name: String)
 data class StreamItem(
     val id: String,
@@ -162,9 +430,15 @@ class MainActivity : ComponentActivity() {
 suspend fun fetchText(urlStr: String, timeoutMs: Int = 12000): String = withContext(Dispatchers.IO) {
     val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
         setRequestProperty("User-Agent", "IPTVSmartersPlayer/1.0")
-        connectTimeout = timeoutMs; readTimeout = timeoutMs
+        connectTimeout = timeoutMs
+        readTimeout = timeoutMs
     }
-    conn.inputStream.bufferedReader().use { it.readText() }
+    try {
+        if (conn.responseCode !in 200..299) throw HttpStatusException(conn.responseCode)
+        conn.inputStream.bufferedReader().use { it.readText() }
+    } finally {
+        conn.disconnect()
+    }
 }
 
 suspend fun drainResponse(urlStr: String, timeoutMs: Int = 12000) = withContext(Dispatchers.IO) {
@@ -174,7 +448,7 @@ suspend fun drainResponse(urlStr: String, timeoutMs: Int = 12000) = withContext(
         readTimeout = timeoutMs
     }
     try {
-        if (conn.responseCode !in 200..299) throw IOException("HTTP ${conn.responseCode}")
+        if (conn.responseCode !in 200..299) throw HttpStatusException(conn.responseCode)
         conn.inputStream.use { input ->
             val buffer = ByteArray(8192)
             while (input.read(buffer) != -1) Unit
@@ -206,6 +480,9 @@ fun MastvMobileApp() {
     var username by remember { mutableStateOf(prefs.getString("user", "") ?: "") }
     var password by remember { mutableStateOf(prefs.getString("pass", "") ?: "") }
     var restoringSession by remember { mutableStateOf(username.isNotBlank() && password.isNotBlank()) }
+    var loginBusy by remember { mutableStateOf(false) }
+    var loginError by remember { mutableStateOf<LoginBannerError?>(null) }
+    var savedAccounts by remember { mutableStateOf(loadSavedAccounts(prefs)) }
     var expText by remember { mutableStateOf("--/--/----") }
     var accountType by remember { mutableStateOf("PREMIUM") }
     var expiresToday by remember { mutableStateOf(false) }
@@ -228,9 +505,123 @@ fun MastvMobileApp() {
     DisposableEffect(Unit) { onDispose { exoPlayer.release() } }
     fun playUrl(url: String) { exoPlayer.setMediaItem(MediaItem.fromUri(url)); exoPlayer.prepare(); exoPlayer.play() }
 
+    fun applyAccountInfo(info: JSONObject, expirationMillis: Long?) {
+        consText = "${info.optString("active_cons", "0")}/${info.optString("max_connections", "1")}"
+        accountType = if (info.optString("is_trial") == "1") "DEMO" else "PREMIUM"
+        if (expirationMillis != null) {
+            val expiration = Date(expirationMillis)
+            expText = formatExpiration(expirationMillis)
+            expiresToday = SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(expiration) ==
+                SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(Date())
+            daysLeft = maxOf(0, ((expirationMillis - System.currentTimeMillis()) / 86400000L)).toString()
+        } else {
+            expText = "Ilimitado"
+            expiresToday = false
+            daysLeft = "∞"
+        }
+    }
+
+    fun rememberAccount(server: ServerOption, user: String, pass: String, expirationMillis: Long?) {
+        val account = SavedAccount(server.name, server.url, user, pass, expirationMillis)
+        savedAccounts = (savedAccounts.filterNot { it.serverUrl == server.url && it.username == user } + account)
+        persistSavedAccounts(prefs, savedAccounts)
+        prefs.edit()
+            .putString("user", user)
+            .putString("pass", pass)
+            .putString("server_url", server.url)
+            .apply()
+    }
+
+    suspend fun authenticateAndLogin(server: ServerOption, rawUser: String, rawPass: String) {
+        loginBusy = true
+        loginError = null
+        syncMessage = "Validando conexión..."
+        val cleanUser = rawUser.trim()
+        val cleanPass = rawPass.trim()
+        var authenticating = true
+        try {
+            if (!hasInternetConnection(ctx)) throw NoInternetException()
+            val authUrl = Uri.parse("${server.url}/player_api.php").buildUpon()
+                .appendQueryParameter("username", cleanUser)
+                .appendQueryParameter("password", cleanPass)
+                .build().toString()
+            val response = fetchText(authUrl)
+            authenticating = false
+            val info = JSONObject(response).optJSONObject("user_info") ?: throw InvalidPlayerResponseException()
+            if (info.optInt("auth") != 1) {
+                loginError = LoginBannerError(
+                    "Usuario o contraseña incorrectos. Revisa tus datos e intenta nuevamente.",
+                    LoginErrorType.CREDENTIALS,
+                )
+                return
+            }
+            val expirationMillis = parseXtreamExpirationMillis(info.opt("exp_date")?.toString())
+            if (expirationMillis != null && expirationMillis < System.currentTimeMillis()) {
+                loginError = LoginBannerError(
+                    "Tu cuenta venció el ${formatExpiration(expirationMillis)}. Renueva tu suscripción para continuar.",
+                    LoginErrorType.EXPIRED,
+                )
+                return
+            }
+
+            applyAccountInfo(info, expirationMillis)
+            suspend fun sync(action: String) {
+                val url = Uri.parse("${server.url}/player_api.php").buildUpon()
+                    .appendQueryParameter("username", cleanUser)
+                    .appendQueryParameter("password", cleanPass)
+                    .appendQueryParameter("action", action)
+                    .build().toString()
+                drainResponse(url)
+            }
+            syncMessage = "Descargando categorías..."
+            sync("get_vod_categories")
+            sync("get_series_categories")
+            sync("get_live_categories")
+            syncMessage = "Descargando películas..."
+            sync("get_vod_streams")
+            syncMessage = "Descargando series..."
+            sync("get_series")
+            syncMessage = "Descargando canales en vivo..."
+            sync("get_live_streams")
+
+            rememberAccount(server, cleanUser, cleanPass, expirationMillis)
+            selectedServer = server
+            username = cleanUser
+            password = cleanPass
+            loggedIn = true
+            showAccountDialog = true
+            scope.launch {
+                try {
+                    val m3u = fetchText("${server.url}/playlist/$cleanUser/$cleanPass/m3u")
+                    val map = mutableMapOf<String, String>()
+                    var last = ""
+                    m3u.lineSequence().forEach { line ->
+                        val value = line.trim()
+                        if (value.startsWith("#EXTINF")) {
+                            last = value.substringAfterLast(",").trim().lowercase()
+                        } else if (value.startsWith("http") && last.isNotEmpty()) {
+                            map[last] = value
+                            last = ""
+                        }
+                    }
+                    m3uMap = map
+                } catch (_: Exception) {
+                    // The optional playlist does not gate an authenticated Xtream session.
+                }
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            loginError = loginBannerError(error, authenticationRequest = authenticating)
+        } finally {
+            loginBusy = false
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (username.isNotBlank() && password.isNotBlank()) {
             try {
+                if (!hasInternetConnection(ctx)) throw NoInternetException()
                 val response = fetchText(
                     Uri.parse("${selectedServer.url}/player_api.php").buildUpon()
                         .appendQueryParameter("username", username.trim())
@@ -238,26 +629,28 @@ fun MastvMobileApp() {
                         .build().toString(),
                     5000,
                 )
-                val info = JSONObject(response).optJSONObject("user_info")
-                if (info?.optInt("auth") == 1) {
-                    consText = "${info.optString("active_cons", "0")}/${info.optString("max_connections", "1")}"
-                    accountType = if (info.optString("is_trial") == "1") "DEMO" else "PREMIUM"
-                    val exp = info.optLong("exp_date", 0L)
-                    if (exp > 0) {
-                        val expiration = Date(exp * 1000)
-                        expText = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(expiration)
-                        expiresToday = SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(expiration) ==
-                            SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(Date())
-                        daysLeft = maxOf(0, ((exp * 1000 - System.currentTimeMillis()) / 86400000L)).toString()
+                val info = JSONObject(response).optJSONObject("user_info") ?: throw InvalidPlayerResponseException()
+                if (info.optInt("auth") != 1) {
+                    loginError = LoginBannerError(
+                        "Usuario o contraseña incorrectos. Revisa tus datos e intenta nuevamente.",
+                        LoginErrorType.CREDENTIALS,
+                    )
+                } else {
+                    val expirationMillis = parseXtreamExpirationMillis(info.opt("exp_date")?.toString())
+                    if (expirationMillis != null && expirationMillis < System.currentTimeMillis()) {
+                        loginError = LoginBannerError(
+                            "Tu cuenta venció el ${formatExpiration(expirationMillis)}. Renueva tu suscripción para continuar.",
+                            LoginErrorType.EXPIRED,
+                        )
                     } else {
-                        expText = "Ilimitado"
-                        daysLeft = "∞"
+                        applyAccountInfo(info, expirationMillis)
+                        rememberAccount(selectedServer, username.trim(), password.trim(), expirationMillis)
+                        loggedIn = true
+                        showAccountDialog = true
                     }
-                    loggedIn = true
-                    showAccountDialog = true
                 }
-            } catch (_: Exception) {
-                // Retain credentials and show login if the server is temporarily unavailable.
+            } catch (error: Exception) {
+                loginError = loginBannerError(error, authenticationRequest = true)
             } finally {
                 restoringSession = false
             }
@@ -293,33 +686,28 @@ fun MastvMobileApp() {
     }
 
     if (!loggedIn) {
-        var loading by remember { mutableStateOf(false) }
-        var errorMsg by remember { mutableStateOf<String?>(null) }
         var showPass by remember { mutableStateOf(false) }
         var expandedSrv by remember { mutableStateOf(false) }
-
-        if (loading) {
-            Column(
-                Modifier.fillMaxSize().background(BgDark).padding(32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Box(Modifier.background(OrangeMain, RoundedCornerShape(18.dp)).padding(horizontal = 24.dp, vertical = 10.dp)) {
-                    Text("MASTV", fontSize = 28.sp, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic, color = Color.White)
+        var formTransition by remember { mutableIntStateOf(0) }
+        val accountShake = remember { Animatable(0f) }
+        val passwordShake = remember { Animatable(0f) }
+        LaunchedEffect(loginError) {
+            if (loginError != null) {
+                repeat(2) {
+                    accountShake.animateTo(9f, spring())
+                    accountShake.animateTo(-9f, spring())
+                    accountShake.animateTo(0f, spring())
+                    passwordShake.animateTo(9f, spring())
+                    passwordShake.animateTo(-9f, spring())
+                    passwordShake.animateTo(0f, spring())
                 }
-                Spacer(Modifier.height(28.dp))
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = OrangeMain,
-                    trackColor = Color(0xFF292929),
-                )
-                Spacer(Modifier.height(18.dp))
-                Text(syncMessage, color = Color.White, fontWeight = FontWeight.Bold)
             }
-            return
         }
 
-        Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
             Box(Modifier.background(OrangeMain, RoundedCornerShape(18.dp)).padding(horizontal = 24.dp, vertical = 10.dp)) {
                 Text("MASTV", fontSize = 28.sp, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic, color = Color.White)
             }
@@ -335,79 +723,77 @@ fun MastvMobileApp() {
                     servers.forEach { srv -> DropdownMenuItem(text = { Text(srv.name, color = Color.White) }, onClick = { selectedServer = srv; prefs.edit().putString("server_url", srv.url).apply(); expandedSrv = false }) }
                 }
             }
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Cuenta") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Contraseña") }, singleLine = true, visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(), trailingIcon = { IconButton(onClick = { showPass = !showPass }) { Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility, null) } }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
-            errorMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Color(0xFFFF5252), fontSize = 12.sp) }
+            AnimatedContent(
+                targetState = formTransition,
+                transitionSpec = { (fadeIn() + slideInVertically { it / 10 }) togetherWith fadeOut() },
+                label = "login-form-transition",
+            ) {
+                Column {
+                    OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Cuenta") }, singleLine = true, modifier = Modifier.fillMaxWidth().offset { IntOffset(accountShake.value.roundToInt(), 0) }, shape = RoundedCornerShape(12.dp))
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Contraseña") }, singleLine = true, visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(), trailingIcon = { IconButton(onClick = { showPass = !showPass }) { Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility, null) } }, modifier = Modifier.fillMaxWidth().offset { IntOffset(passwordShake.value.roundToInt(), 0) }, shape = RoundedCornerShape(12.dp))
+                }
+            }
             Spacer(Modifier.height(20.dp))
+            LoginErrorBanner(loginError)
+            Spacer(Modifier.height(14.dp))
             Button(
-                onClick = {
-                    scope.launch {
-                        loading = true; errorMsg = null
-                        try {
-                            val cleanUser = username.trim()
-                            val cleanPass = password.trim()
-                            val authUrl = Uri.parse("${selectedServer.url}/player_api.php").buildUpon()
-                                .appendQueryParameter("username", cleanUser)
-                                .appendQueryParameter("password", cleanPass)
-                                .build().toString()
-                            val res = fetchText(authUrl)
-                            val info = JSONObject(res).getJSONObject("user_info")
-                            if (info.optInt("auth") == 1) {
-                                prefs.edit()
-                                    .putString("user", cleanUser)
-                                    .putString("pass", cleanPass)
-                                    .putString("server_url", selectedServer.url)
-                                    .apply()
-                                consText = "${info.optString("active_cons", "0")}/${info.optString("max_connections", "1")}"
-                                accountType = if (info.optString("is_trial") == "1") "DEMO" else "PREMIUM"
-                                val exp = info.optLong("exp_date", 0L)
-                                if (exp > 0) {
-                                    val expiration = Date(exp * 1000)
-                                    expText = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(expiration)
-                                    expiresToday = SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(expiration) ==
-                                        SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(Date())
-                                    daysLeft = maxOf(0, ((exp * 1000 - System.currentTimeMillis()) / 86400000L)).toString()
-                                } else {
-                                    expText = "Ilimitado"
-                                    expiresToday = false
-                                }
-                                suspend fun sync(action: String) {
-                                    val url = Uri.parse("${selectedServer.url}/player_api.php").buildUpon()
-                                        .appendQueryParameter("username", cleanUser)
-                                        .appendQueryParameter("password", cleanPass)
-                                        .appendQueryParameter("action", action)
-                                        .build().toString()
-                                    drainResponse(url)
-                                }
-                                syncMessage = "Descargando categorías..."
-                                sync("get_vod_categories")
-                                sync("get_series_categories")
-                                sync("get_live_categories")
-                                syncMessage = "Descargando películas..."
-                                sync("get_vod_streams")
-                                syncMessage = "Descargando series..."
-                                sync("get_series")
-                                syncMessage = "Descargando canales en vivo..."
-                                sync("get_live_streams")
-                                loggedIn = true
-                                showAccountDialog = true
-                                launch {
-                                    try {
-                                        val m3u = fetchText("${selectedServer.url}/playlist/${username.trim()}/${password.trim()}/m3u")
-                                        val map = mutableMapOf<String, String>(); var last = ""
-                                        m3u.lineSequence().forEach { l -> val t = l.trim(); if (t.startsWith("#EXTINF")) last = t.substringAfterLast(",").trim().lowercase() else if (t.startsWith("http") && last.isNotEmpty()) { map[last] = t; last = "" } }
-                                        m3uMap = map
-                                    } catch (_: Exception) {}
-                                }
-                            } else errorMsg = "Usuario o contraseña incorrectos"
-                        } catch (e: Exception) { errorMsg = "Error: ${e.message}" }
-                        loading = false
+                onClick = { scope.launch { authenticateAndLogin(selectedServer, username, password) } },
+                enabled = !loginBusy && username.isNotBlank() && password.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = OrangeMain),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+            ) {
+                AnimatedContent(targetState = loginBusy, label = "login-button-content") { busy ->
+                    if (busy) {
+                        CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
+                    } else {
+                        Text("Iniciar Sesión", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
+                    }
+                }
+            }
+            if (loginBusy) {
+                Spacer(Modifier.height(10.dp))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = OrangeMain, trackColor = Color(0xFF292929))
+                Spacer(Modifier.height(6.dp))
+                Text(syncMessage, color = Color.LightGray, fontSize = 12.sp)
+            }
+            Spacer(Modifier.height(20.dp))
+            SavedAccountsSection(
+                accounts = savedAccounts,
+                onSelect = { account ->
+                    val server = ServerOption(account.serverName, account.serverUrl)
+                    selectedServer = server
+                    username = account.username
+                    password = account.password
+                    formTransition++
+                    loginError = null
+                    if (account.expDateMillis != null && account.expDateMillis < System.currentTimeMillis()) {
+                        loginError = LoginBannerError(
+                            "Tu cuenta venció el ${formatExpiration(account.expDateMillis)}. Renueva tu suscripción para continuar.",
+                            LoginErrorType.EXPIRED,
+                        )
+                    } else {
+                        scope.launch { authenticateAndLogin(server, account.username, account.password) }
                     }
                 },
-                enabled = !loading && username.isNotBlank() && password.isNotBlank(), colors = ButtonDefaults.buttonColors(containerColor = OrangeMain), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().height(52.dp)
-            ) { Text("Iniciar Sesión", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White) }
+                onDelete = { account ->
+                    savedAccounts = savedAccounts.filterNot { it.serverUrl == account.serverUrl && it.username == account.username }
+                    persistSavedAccounts(prefs, savedAccounts)
+                    if (prefs.getString("server_url", null) == account.serverUrl &&
+                        prefs.getString("user", null) == account.username
+                    ) {
+                        prefs.edit().remove("user").remove("pass").remove("server_url").apply()
+                        restoringSession = false
+                    }
+                },
+                onAdd = {
+                    username = ""
+                    password = ""
+                    formTransition++
+                    loginError = null
+                },
+            )
         }
         return
     }

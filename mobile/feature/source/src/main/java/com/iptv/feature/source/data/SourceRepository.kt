@@ -48,9 +48,36 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
+import java.text.ParsePosition
+import java.text.SimpleDateFormat
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+
+private fun parseXtreamExpirationMillis(raw: String?): Long? {
+    val value = raw?.trim()?.takeUnless { it.isEmpty() || it.equals("null", ignoreCase = true) } ?: return null
+    value.toLongOrNull()?.let { seconds ->
+        if (seconds == 0L) return null
+        return Math.multiplyExact(seconds, 1000L)
+    }
+    listOf(
+        "dd/MM/yyyy HH:mm",
+        "dd/MM/yyyy",
+        "dd-MM-yyyy HH:mm",
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-dd",
+        "yyyy-MM-dd'T'HH:mm:ss",
+        "yyyy-MM-dd'T'HH:mm:ssXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+    ).forEach { pattern ->
+        val position = ParsePosition(0)
+        val parsed = SimpleDateFormat(pattern, Locale.getDefault()).apply { isLenient = false }
+            .parse(value, position)
+        if (parsed != null && position.index == value.length) return parsed.time
+    }
+    throw IllegalArgumentException("Invalid Xtream expiration date")
+}
 
 /**
  * Slice "source": alta, validación y sincronización de fuentes (M3U por URL y
@@ -204,11 +231,18 @@ class SourceRepository @Inject constructor(
         }
         emit(SourceSyncPhase.Progress(SyncStep.AUTHENTICATING, 0))
         var createdSourceId: Long? = null
+        var authenticating = true
         try {
             val response = xtreamClient.authenticate(server.scheme, server.host, server.port, cleanUser, cleanPass)
+            authenticating = false
             val user = response.user_info
             if (user.auth != 1) {
                 emit(SourceSyncPhase.Failed(SourceError.InvalidCredentials))
+                return@flow
+            }
+            val expirationMillis = parseXtreamExpirationMillis(user.exp_date)
+            if (expirationMillis != null && expirationMillis < System.currentTimeMillis()) {
+                emit(SourceSyncPhase.Failed(SourceError.AccountInactive("Expired")))
                 return@flow
             }
             if (!user.status.equals("Active", ignoreCase = true)) {
@@ -235,7 +269,11 @@ class SourceRepository @Inject constructor(
             }
         } catch (e: HttpCodeException) {
             cleanupFailedImport(createdSourceId)
-            val error = if (e.code == 401 || e.code == 403) SourceError.InvalidCredentials else SourceError.Network
+            val error = if (e.code == 401 || e.code == 403 || (authenticating && e.code == 404)) {
+                SourceError.InvalidCredentials
+            } else {
+                SourceError.Network
+            }
             emit(SourceSyncPhase.Failed(error))
         } catch (e: IOException) {
             cleanupFailedImport(createdSourceId)
