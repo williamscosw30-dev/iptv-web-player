@@ -752,10 +752,31 @@ function renderLiveChannels(list) {
 document.getElementById('live-search').oninput = (e) => renderLiveChannels(liveChannels.filter(c => (c.name || '').toLowerCase().includes(e.target.value.toLowerCase())));
 function playLive(ch) {
     const v = document.getElementById('video-player'), url = `${session.dns}/live/${session.username}/${session.password}/${ch.stream_id}.ts`;
-    document.getElementById('live-badge').textContent = 'EN VIVO: ' + ch.name;
+    const hlsUrl = url.replace(/\.ts(?:\?.*)?$/i, ".m3u8");
+    const badge = document.getElementById('live-badge');
+    badge.textContent = 'Conectando: ' + ch.name;
     if (hls) hls.destroy();
-    if (Hls.isSupported()) { hls = new Hls(); hls.loadSource(url); hls.attachMedia(v); hls.on(Hls.Events.MANIFEST_PARSED, () => v.play()); }
-    else { v.src = url; v.play(); }
+    if (Hls.isSupported()) {
+        hls = new Hls();
+        hls.loadSource(hlsUrl);
+        hls.attachMedia(v);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            badge.textContent = 'EN VIVO: ' + ch.name;
+            v.play();
+        });
+        hls.on(Hls.Events.ERROR, (_, data) => {
+            if (data.fatal) {
+                hls.destroy();
+                hls = null;
+                badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible';
+            }
+        });
+    } else {
+        v.onerror = () => { badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible'; };
+        v.onplaying = () => { badge.textContent = 'EN VIVO: ' + ch.name; };
+        v.src = hlsUrl;
+        v.play().catch(() => { badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible'; });
+    }
 }
 let sportsMatches = [], sportsSub = "horario", selectedDayOffset = 0;
 const reminderStorageKey = "iptv_sports_reminders";
@@ -825,6 +846,52 @@ async function fetchChannelEpg(channel) {
     return fallback?.epg_listings || [];
 }
 
+async function fetchEspnSchedules(channels) {
+    const leagues = [
+        "soccer/eng.1", "soccer/esp.1", "soccer/ita.1", "soccer/ger.1",
+        "soccer/fra.1", "soccer/uefa.champions", "soccer/uefa.europa", "soccer/usa.1",
+        "basketball/nba", "football/nfl", "hockey/nhl", "baseball/mlb"
+    ];
+    const today = new Date();
+    const date = `${today.getFullYear()}${String(today.getMonth() + 1).padStart(2, "0")}${String(today.getDate()).padStart(2, "0")}`;
+    let failedRequests = 0;
+    const groups = await Promise.all(leagues.map(async leaguePath => {
+        try {
+            const response = await fetch(`sports.php?league=${encodeURIComponent(leaguePath)}&date=${date}`);
+            if (!response.ok) throw new Error(`ESPN HTTP ${response.status}`);
+            const payload = await response.json();
+            const league = payload.leagues?.[0]?.name || leaguePath.split("/")[1];
+            const channel = channels.find(item => (item.name || "").toLowerCase().includes(league.toLowerCase())) || null;
+            return (payload.events || []).map(event => {
+                const start = Date.parse(event.date);
+                if (!Number.isFinite(start)) return null;
+                const competitors = event.competitions?.[0]?.competitors || [];
+                const names = competitors.map(item => item.team?.displayName).filter(Boolean);
+                const title = names.length >= 2 ? `${names[0]} vs ${names[1]}` : event.name;
+                if (!title) return null;
+                return {
+                    id: `espn:${event.id}`,
+                    ch: channel,
+                    title,
+                    league,
+                    start,
+                    end: NaN,
+                    logo: channel?.stream_icon || ""
+                };
+            }).filter(Boolean);
+        } catch (error) {
+            failedRequests++;
+            console.warn(`ESPN schedule request failed for ${leaguePath}`, error);
+            return [];
+        }
+    }));
+    const events = groups.flat();
+    if (!events.length && failedRequests === leagues.length) {
+        throw new Error("No se pudo obtener la programación desde ESPN");
+    }
+    return events;
+}
+
 async function mapWithConcurrency(items, concurrency, callback) {
     const results = new Array(items.length);
     let next = 0;
@@ -841,36 +908,34 @@ async function initPartidos() {
     const box = document.getElementById("sports-channels");
     box.innerHTML = "<p class=\"text-center text-zinc-500 text-xs py-8\">Cargando horarios deportivos del servidor...</p>";
     try {
-        const cats = await callApi({ action: "get_live_categories" });
-        if (!Array.isArray(cats)) throw new Error(cats?.error || "No se pudieron cargar las categorías deportivas");
-        const sportCats = cats.filter(c => /evento|deport|sport|futbol|football|soccer|espn|fox|liga|nba|nfl|uefa|bein/i.test(c.category_name || ""));
-        const channelGroups = await Promise.all(sportCats.map(async category => {
-            const list = await callApi({ action: "get_live_streams", category_id: category.category_id });
-            if (!Array.isArray(list)) throw new Error(list?.error || `No se pudieron cargar los canales de ${category.category_name}`);
-            return list.map(channel => ({ ...channel, _cat: category.category_name }));
-        }));
+        let channelGroups = [];
+        try {
+            const cats = await callApi({ action: "get_live_categories" });
+            if (!Array.isArray(cats)) throw new Error(cats?.error || "No se pudieron cargar las categorías deportivas");
+            const sportCats = cats.filter(c => /evento|deport|sport|futbol|football|soccer|espn|fox|liga|nba|nfl|uefa|bein/i.test(c.category_name || ""));
+            channelGroups = await Promise.all(sportCats.map(async category => {
+                const list = await callApi({ action: "get_live_streams", category_id: category.category_id });
+                if (!Array.isArray(list)) throw new Error(list?.error || `No se pudieron cargar los canales de ${category.category_name}`);
+                return list.map(channel => ({ ...channel, _cat: category.category_name }));
+            }));
+        } catch (error) {
+            console.warn("Xtream sports channel lookup failed; trying ESPN", error);
+        }
         const channels = channelGroups.flat();
-        if (!channels.length) {
-            sportsMatches = [];
-            tabCache.sportsInitialized = true;
-            renderSportsView();
-            return;
+        let schedules = [];
+        if (channels.length) {
+            schedules = (await mapWithConcurrency(channels, 6, async channel => {
+                try {
+                    const listings = await fetchChannelEpg(channel);
+                    return parseSportEvents(channel, listings);
+                } catch (error) {
+                    console.warn(`Xtream EPG lookup failed for ${channel.name}`, error);
+                    return [];
+                }
+            })).flat();
         }
-
-        let failedLookups = 0;
-        const schedules = await mapWithConcurrency(channels, 6, async channel => {
-            try {
-                const listings = await fetchChannelEpg(channel);
-                return parseSportEvents(channel, listings);
-            } catch {
-                failedLookups++;
-                return [];
-            }
-        });
-        sportsMatches = schedules.flat().sort((a, b) => a.start - b.start);
-        if (!sportsMatches.length && failedLookups === channels.length) {
-            throw new Error("El servidor no pudo proporcionar la guía de programación deportiva");
-        }
+        sportsMatches = (schedules.length ? schedules : await fetchEspnSchedules(channels))
+            .sort((a, b) => a.start - b.start);
         scheduleReminderNotifications();
         buildDaysBar();
         tabCache.sportsInitialized = true;
@@ -922,7 +987,7 @@ function scheduleReminderNotifications() {
         if (delay > 2147483647) return;
         const timer = setTimeout(() => {
             if (Notification.permission === "granted") {
-                new Notification(event.title, { body: `El evento comienza ahora en ${event.ch.name}` });
+                new Notification(event.title, { body: `El evento comienza ahora en ${event.ch?.name || event.league}` });
             }
             reminderTimers.delete(event.id);
         }, delay);
@@ -1005,7 +1070,7 @@ function matchRowHtml(event, reminders) {
           <div class="w-16 text-center shrink-0">${badge}</div>
           <div class="flex-1 text-center min-w-0">
             ${center}
-            <span class="block text-[10px] text-zinc-500 mt-0.5 truncate">${escapeHtml(event.league)} · ${escapeHtml(event.ch.name)}</span>
+            <span class="block text-[10px] text-zinc-500 mt-0.5 truncate">${escapeHtml(event.league)} · ${escapeHtml(event.ch?.name || "ESPN")}</span>
           </div>
         </button>
         <button type="button" onclick="toggleSportReminder(${eventIndex},this)" aria-label="Recordatorio de ${escapeHtml(event.title)}" aria-pressed="${reminded}" title="${reminded ? "Desactivar" : "Activar"} recordatorio" class="w-8 h-8 text-center ${reminded ? "text-[#ff5e00]" : "text-zinc-500"} hover:text-[#ff5e00] shrink-0"><i class="fa-regular fa-bell"></i></button>
@@ -1017,7 +1082,9 @@ function matchRowHtml(event, reminders) {
 
 function openSportMatch(eventIndex) {
     const found = sportsMatches[eventIndex];
-    if (found) { switchTab("vivo"); playLive(found.ch); }
+    if (!found) return;
+    if (found.ch) { switchTab("vivo"); playLive(found.ch); }
+    else openSportDetail(eventIndex);
 }
 
 function channelsForSportEvent(event) {
@@ -1027,8 +1094,10 @@ function channelsForSportEvent(event) {
         Math.abs(match.start - event.start) < 3600000
     );
     const channels = new Map();
-    channels.set(String(event.ch.stream_id), event.ch);
-    matches.forEach(match => channels.set(String(match.ch.stream_id), match.ch));
+    if (event.ch) channels.set(String(event.ch.stream_id), event.ch);
+    matches.forEach(match => {
+        if (match.ch) channels.set(String(match.ch.stream_id), match.ch);
+    });
     return [...channels.values()];
 }
 
@@ -1049,7 +1118,7 @@ function openSportDetail(eventIndex) {
             ${channels.map((channel, channelIndex) => `
               <button type="button" onclick="playSportChannel(${eventIndex},${channelIndex})" class="rounded-xl bg-[#ff5e00] hover:bg-orange-500 px-3 py-3 text-left text-xs font-black text-white flex items-center justify-between">
                 <span>${escapeHtml(channel.name)}</span><i class="fa-solid fa-play"></i>
-              </button>`).join("")}
+              </button>`).join("") || '<p class="text-xs text-zinc-500">No hay un canal deportivo asociado a este evento.</p>'}
           </div>
         </div>
       </div>`;

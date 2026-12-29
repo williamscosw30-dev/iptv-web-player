@@ -67,6 +67,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.Player
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -514,15 +515,86 @@ fun MastvMobileApp() {
     var selectedLiveChannel by remember { mutableStateOf<StreamItem?>(null) }
     var fullscreenLive by remember { mutableStateOf(false) }
     var vodFullscreen by remember { mutableStateOf(false) }
+    var activeLiveUrl by remember { mutableStateOf<String?>(null) }
+    var activeLiveMimeType by remember { mutableStateOf<String?>(null) }
+    var liveFallbackAttempted by remember { mutableStateOf(false) }
+    var livePlaybackBuffering by remember { mutableStateOf(false) }
+    var livePlaybackError by remember { mutableStateOf<String?>(null) }
     val apiCache = remember { SessionApiCache() }
     val catalogCache = remember { SessionCatalogCache() }
 
     val exoPlayer = remember {
-        val ds = DefaultHttpDataSource.Factory().setUserAgent("IPTVSmartersPlayer/1.0").setAllowCrossProtocolRedirects(true)
+        val ds = DefaultHttpDataSource.Factory()
+            .setUserAgent("Mozilla/5.0 (Linux; Android) MASTV/1.0")
+            .setAllowCrossProtocolRedirects(true)
         ExoPlayer.Builder(ctx).setMediaSourceFactory(DefaultMediaSourceFactory(ds)).build().apply { playWhenReady = true }
     }
     DisposableEffect(Unit) { onDispose { exoPlayer.release() } }
-    fun playUrl(url: String) { exoPlayer.setMediaItem(MediaItem.fromUri(url)); exoPlayer.prepare(); exoPlayer.play() }
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                if (mediaItem?.localConfiguration?.uri?.toString() != activeLiveUrl) {
+                    activeLiveUrl = null
+                    livePlaybackBuffering = false
+                    livePlaybackError = null
+                }
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                livePlaybackBuffering = activeLiveUrl != null && playbackState == Player.STATE_BUFFERING
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                val url = activeLiveUrl ?: return
+                val isFormatError = error.errorCode in setOf(
+                    androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                    androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+                )
+                if (isFormatError && !liveFallbackAttempted) {
+                    liveFallbackAttempted = true
+                    val mimeType = if (activeLiveMimeType == MimeTypes.APPLICATION_M3U8) {
+                        MimeTypes.VIDEO_MP2T
+                    } else {
+                        MimeTypes.APPLICATION_M3U8
+                    }
+                    activeLiveMimeType = mimeType
+                    livePlaybackBuffering = true
+                    exoPlayer.setMediaItem(MediaItem.Builder().setUri(url).setMimeType(mimeType).build())
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                } else {
+                    livePlaybackBuffering = false
+                    livePlaybackError = "No se pudo reproducir este canal. Puede estar caído o usar un formato no compatible."
+                }
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose { exoPlayer.removeListener(listener) }
+    }
+    fun playUrl(url: String, isLive: Boolean = false) {
+        activeLiveUrl = url.takeIf { isLive }
+        liveFallbackAttempted = false
+        livePlaybackError = null
+        livePlaybackBuffering = isLive
+        val mimeType = if (isLive) {
+            if (url.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) {
+                MimeTypes.APPLICATION_M3U8
+            } else {
+                MimeTypes.VIDEO_MP2T
+            }
+        } else {
+            null
+        }
+        activeLiveMimeType = mimeType
+        val mediaItem = MediaItem.Builder().setUri(url).apply {
+            mimeType?.let { setMimeType(it) }
+        }.build()
+        exoPlayer.setMediaItem(mediaItem)
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+    }
 
     fun applyAccountInfo(info: JSONObject, expirationMillis: Long?) {
         consText = "${info.optString("active_cons", "0")}/${info.optString("max_connections", "1")}"
@@ -882,7 +954,9 @@ fun MastvMobileApp() {
                 1 -> LiveTvScreen(
                     selectedServer.url, username, password, m3uMap, exoPlayer, apiCache,
                     initialChannel = selectedLiveChannel,
-                    onPlay = { playUrl(it) },
+                    onPlay = { playUrl(it, isLive = true) },
+                    isBuffering = livePlaybackBuffering,
+                    playbackError = livePlaybackError,
                     onFullscreenChanged = { fullscreenLive = it },
                     onEnterPip = {
                         try {
@@ -903,7 +977,7 @@ fun MastvMobileApp() {
                 2 -> SportsScreen(selectedServer.url, username, password, apiCache, prefs) { channel ->
                     selectedLiveChannel = channel
                     currentTab = 1
-                    playUrl(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "${selectedServer.url}/live/$username/$password/${channel.id}")
+                    playUrl(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "${selectedServer.url}/live/$username/$password/${channel.id}", isLive = true)
                 }
                 3 -> FastVodHomeScreen(selectedServer.url, username, password, true, exoPlayer, apiCache, catalogCache) {
                     vodFullscreen = it
@@ -1001,6 +1075,8 @@ fun LiveTvScreen(
     apiCache: SessionApiCache,
     initialChannel: StreamItem?,
     onPlay: (String) -> Unit,
+    isBuffering: Boolean,
+    playbackError: String?,
     onFullscreenChanged: (Boolean) -> Unit,
     onEnterPip: () -> Unit,
 ) {
@@ -1141,6 +1217,7 @@ fun LiveTvScreen(
             } else {
                 LivePlayerSurface(player, resizeMode, Modifier.fillMaxSize())
             }
+            LivePlaybackStatus(isBuffering, playbackError, Modifier.fillMaxSize())
             if (controlsVisible && activeCh != null) {
                 Text(
                     activeCh?.name ?: "MASTV EN VIVO",
@@ -1205,6 +1282,7 @@ fun LiveTvScreen(
             } else {
                 LivePlayerSurface(player, resizeMode, Modifier.fillMaxSize())
             }
+            LivePlaybackStatus(isBuffering, playbackError, Modifier.fillMaxSize())
             if (controlsVisible && activeCh != null) {
             Text(activeCh?.name ?: "MASTV EN VIVO", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(10.dp).background(Color.Black.copy(0.6f), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 4.dp))
             Row(
@@ -1270,6 +1348,31 @@ fun LiveTvScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.LivePlaybackStatus(
+    isBuffering: Boolean,
+    error: String?,
+    modifier: Modifier = Modifier,
+) {
+    if (isBuffering || error != null) {
+        Column(
+            modifier = modifier,
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            if (isBuffering) CircularProgressIndicator(color = OrangeMain)
+            Text(
+                error ?: "Conectando con el canal…",
+                color = Color.White,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(12.dp)
+                    .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
         }
     }
 }
