@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -520,6 +521,8 @@ fun MastvMobileApp() {
     var selectedLiveChannel by remember { mutableStateOf<StreamItem?>(null) }
     var fullscreenLive by remember { mutableStateOf(false) }
     var vodFullscreen by remember { mutableStateOf(false) }
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val isAnyFullscreen = vodFullscreen || (currentTab == 1 && fullscreenLive)
     var activeLiveUrl by remember { mutableStateOf<String?>(null) }
     var activeLiveMimeType by remember { mutableStateOf<String?>(null) }
     var liveFallbackAttempted by remember { mutableStateOf(false) }
@@ -926,13 +929,13 @@ fun MastvMobileApp() {
     }
 
     Scaffold(
-        contentWindowInsets = if (vodFullscreen || (currentTab == 1 && fullscreenLive)) {
+        contentWindowInsets = if (isAnyFullscreen) {
             WindowInsets(0, 0, 0, 0)
         } else {
             ScaffoldDefaults.contentWindowInsets
         },
         bottomBar = {
-            if (!(currentTab == 1 && fullscreenLive) && !vodFullscreen) NavigationBar(
+            if (!isAnyFullscreen && !isLandscape) NavigationBar(
                 modifier = Modifier.navigationBarsPadding(),
                 containerColor = Color(0xFF111111),
             ) {

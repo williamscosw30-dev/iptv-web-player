@@ -564,6 +564,8 @@ fun FastMovieDetailScreen(
         (ctx as? Activity)?.requestedOrientation = if (full) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     }
 
+    BackHandler(enabled = isFullscreen) { toggleFullscreen(false) }
+
     DisposableEffect(isFullscreen) {
         val window = (ctx as? Activity)?.window
         val controller = window?.let { WindowInsetsControllerCompat(it, it.decorView) }
@@ -575,7 +577,10 @@ fun FastMovieDetailScreen(
         }
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
-            if (isFullscreen) onFullscreenChanged(false)
+            if (isFullscreen) {
+                (ctx as? Activity)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                onFullscreenChanged(false)
+            }
         }
     }
 

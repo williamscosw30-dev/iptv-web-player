@@ -1407,18 +1407,19 @@ function playNextSeriesEpisode(season, index) {
 }
 function toggleSeriesFullscreen() {
     const box = document.getElementById("series-player-box").firstElementChild;
-    if (!document.fullscreenElement) {
+    if (!activeFullscreenElement()) {
         (box.requestFullscreen || box.webkitRequestFullscreen)?.call(box);
-        document.getElementById("app-screen").classList.add("hidden");
-        document.querySelector("nav.fixed.bottom-0")?.classList.add("hidden");
     } else {
-        document.exitFullscreen();
-        document.getElementById("app-screen").classList.remove("hidden");
-        document.querySelector("nav.fixed.bottom-0")?.classList.remove("hidden");
+        (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
     }
 }
+function activeFullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+}
 function closeMediaModal() {
-    if (document.fullscreenElement) document.exitFullscreen();
+    if (activeFullscreenElement()) {
+        (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+    }
     if (sportDetailTimer) {
         clearInterval(sportDetailTimer);
         sportDetailTimer = null;
@@ -1426,15 +1427,12 @@ function closeMediaModal() {
     window.activeSportDetailId = null;
     document.getElementById('modal-body').innerHTML = '';
     document.getElementById('media-modal').classList.add('hidden');
-    document.getElementById("app-screen").classList.remove("hidden");
-    document.querySelector("nav.fixed.bottom-0")?.classList.remove("hidden");
 }
-document.addEventListener("fullscreenchange", () => {
-    if (!document.fullscreenElement) {
-        document.getElementById("app-screen").classList.remove("hidden");
-        document.querySelector("nav.fixed.bottom-0")?.classList.remove("hidden");
-    }
-});
+const syncFullscreenNavigation = () => {
+    document.querySelector("nav.fixed.bottom-0")?.classList.toggle("hidden", Boolean(activeFullscreenElement()));
+};
+document.addEventListener("fullscreenchange", syncFullscreenNavigation);
+document.addEventListener("webkitfullscreenchange", syncFullscreenNavigation);
 function refreshCache() {
     apiResponseCache.clear();
     tabCache.vodCategories = null;
