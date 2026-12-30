@@ -63,7 +63,7 @@ fun FastVodHomeScreen(
     player: ExoPlayer,
     apiCache: SessionApiCache,
     catalogCache: SessionCatalogCache,
-    onFullscreenChanged: (Boolean) -> Unit,
+    onFullscreenChange: (Boolean) -> Unit,
 ) {
     var isSeries by remember { mutableStateOf(isDramaOnly) }
     val cacheKey = "$dns|$user|${if (isDramaOnly) "drama" else if (isSeries) "series" else "movies"}"
@@ -191,7 +191,7 @@ fun FastVodHomeScreen(
     BackHandler(enabled = showCategoryDrawer) { showCategoryDrawer = false }
 
     selectedItem?.let { item ->
-        FastMovieDetailScreen(dns, user, pass, item, item.isSeries, player, apiCache, autoPlayOnOpen = isDramaOnly, onFullscreenChanged = onFullscreenChanged) {
+        FastMovieDetailScreen(dns, user, pass, item, item.isSeries, player, apiCache, autoPlayOnOpen = isDramaOnly, onFullscreenChange = onFullscreenChange) {
             player.stop()
             selectedItem = null
         }
@@ -464,7 +464,7 @@ fun FastMovieDetailScreen(
     player: ExoPlayer,
     apiCache: SessionApiCache,
     autoPlayOnOpen: Boolean = false,
-    onFullscreenChanged: (Boolean) -> Unit,
+    onFullscreenChange: (Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
     val ctx = LocalContext.current
@@ -559,7 +559,7 @@ fun FastMovieDetailScreen(
 
     fun toggleFullscreen(full: Boolean) {
         isFullscreen = full
-        onFullscreenChanged(full)
+        onFullscreenChange(full)
         showControls()
         (ctx as? Activity)?.requestedOrientation = if (full) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     }
@@ -579,7 +579,7 @@ fun FastMovieDetailScreen(
             controller?.show(WindowInsetsCompat.Type.systemBars())
             if (isFullscreen) {
                 (ctx as? Activity)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                onFullscreenChanged(false)
+                onFullscreenChange(false)
             }
         }
     }
