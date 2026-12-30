@@ -55,6 +55,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -520,9 +521,9 @@ fun MastvMobileApp() {
     var fullscreenVideo by remember { mutableStateOf<Pair<String, String>?>(null) }
     var selectedLiveChannel by remember { mutableStateOf<StreamItem?>(null) }
     var fullscreenLive by remember { mutableStateOf(false) }
-    var vodFullscreen by remember { mutableStateOf(false) }
+    var isVodFullscreen by remember { mutableStateOf(false) }
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val isAnyFullscreen = vodFullscreen || (currentTab == 1 && fullscreenLive)
+    val isAnyFullscreen = isVodFullscreen || (currentTab == 1 && fullscreenLive)
     var activeLiveUrl by remember { mutableStateOf<String?>(null) }
     var activeLiveMimeType by remember { mutableStateOf<String?>(null) }
     var liveFallbackAttempted by remember { mutableStateOf(false) }
@@ -974,11 +975,29 @@ fun MastvMobileApp() {
             }
         }
     ) { pad ->
-        Box(Modifier.fillMaxSize().padding(pad).background(BgDark)) {
+        val layoutDirection = LocalLayoutDirection.current
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(
+                    start = pad.calculateStartPadding(layoutDirection),
+                    top = pad.calculateTopPadding(),
+                    end = pad.calculateEndPadding(layoutDirection),
+                    bottom = if (isAnyFullscreen || isLandscape) 0.dp else pad.calculateBottomPadding(),
+                )
+                .background(BgDark),
+        ) {
             when (currentTab) {
-                0 -> FastVodHomeScreen(selectedServer.url, username, password, false, exoPlayer, apiCache, catalogCache) {
-                    vodFullscreen = it
-                }
+                0 -> FastVodHomeScreen(
+                    selectedServer.url,
+                    username,
+                    password,
+                    false,
+                    exoPlayer,
+                    apiCache,
+                    catalogCache,
+                    onFullscreenChange = { isVodFullscreen = it },
+                )
                 1 -> LiveTvScreen(
                     selectedServer.url, username, password, m3uMap, exoPlayer, apiCache,
                     initialChannel = selectedLiveChannel,
@@ -1007,9 +1026,16 @@ fun MastvMobileApp() {
                     currentTab = 1
                     playUrl(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "${selectedServer.url}/live/$username/$password/${channel.id}.m3u8", isLive = true)
                 }
-                3 -> FastVodHomeScreen(selectedServer.url, username, password, true, exoPlayer, apiCache, catalogCache) {
-                    vodFullscreen = it
-                }
+                3 -> FastVodHomeScreen(
+                    selectedServer.url,
+                    username,
+                    password,
+                    true,
+                    exoPlayer,
+                    apiCache,
+                    catalogCache,
+                    onFullscreenChange = { isVodFullscreen = it },
+                )
                 4 -> SettingsScreen(username, expText, daysLeft, consText, selectedServer.name, accountType, prefs, apiCache) {
                     exoPlayer.stop()
                     apiCache.clear()
