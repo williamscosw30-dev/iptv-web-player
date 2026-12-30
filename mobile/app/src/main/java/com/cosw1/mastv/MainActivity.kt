@@ -522,8 +522,9 @@ fun MastvMobileApp() {
     var selectedLiveChannel by remember { mutableStateOf<StreamItem?>(null) }
     var fullscreenLive by remember { mutableStateOf(false) }
     var isVodFullscreen by remember { mutableStateOf(false) }
+    val isLiveFullscreen = currentTab == 1 && fullscreenLive
     val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val isAnyFullscreen = isVodFullscreen || (currentTab == 1 && fullscreenLive)
+    val isAnyFullscreen = isVodFullscreen || isLiveFullscreen
     var activeLiveUrl by remember { mutableStateOf<String?>(null) }
     var activeLiveMimeType by remember { mutableStateOf<String?>(null) }
     var liveFallbackAttempted by remember { mutableStateOf(false) }
@@ -531,6 +532,21 @@ fun MastvMobileApp() {
     var livePlaybackError by remember { mutableStateOf<String?>(null) }
     val apiCache = remember { SessionApiCache() }
     val catalogCache = remember { SessionCatalogCache() }
+
+    LaunchedEffect(isVodFullscreen, isLiveFullscreen) {
+        val activity = ctx as? Activity
+        val window = activity?.window
+        val controller = window?.let { WindowInsetsControllerCompat(it, it.decorView) }
+        if (isVodFullscreen || isLiveFullscreen) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            controller?.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller?.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
 
     val liveHttpDataSourceFactory = remember {
         DefaultHttpDataSource.Factory()
@@ -936,41 +952,43 @@ fun MastvMobileApp() {
             ScaffoldDefaults.contentWindowInsets
         },
         bottomBar = {
-            if (!isAnyFullscreen && !isLandscape) NavigationBar(
-                modifier = Modifier.navigationBarsPadding(),
-                containerColor = Color(0xFF111111),
-            ) {
-                val navs = listOf("INICIO" to Icons.Default.Home, "VIVO" to Icons.Default.Tv, "PARTIDOS" to Icons.Default.EmojiEvents, "DRAMABOX" to Icons.Default.Movie, "AJUSTES" to Icons.Default.Settings)
-                navs.forEachIndexed { idx, p ->
-                    NavigationBarItem(
-                        selected = currentTab == idx,
-                        onClick = {
-                            if (idx != 1) {
-                                exoPlayer.pause()
-                                selectedLiveChannel = null
-                                fullscreenLive = false
-                            }
-                            currentTab = idx
-                        },
-                        icon = { Icon(p.second, null, modifier = Modifier.size(20.dp)) },
-                        label = {
-                            Text(
-                                p.first,
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = OrangeMain,
-                            selectedTextColor = OrangeMain,
-                            indicatorColor = Color.Transparent,
-                            unselectedIconColor = Color.Gray,
-                            unselectedTextColor = Color.Gray,
-                        ),
-                    )
+            if (!isVodFullscreen && !isLiveFullscreen) {
+                NavigationBar(
+                    modifier = Modifier.navigationBarsPadding(),
+                    containerColor = Color(0xFF111111),
+                ) {
+                    val navs = listOf("INICIO" to Icons.Default.Home, "VIVO" to Icons.Default.Tv, "PARTIDOS" to Icons.Default.EmojiEvents, "DRAMABOX" to Icons.Default.Movie, "AJUSTES" to Icons.Default.Settings)
+                    navs.forEachIndexed { idx, p ->
+                        NavigationBarItem(
+                            selected = currentTab == idx,
+                            onClick = {
+                                if (idx != 1) {
+                                    exoPlayer.pause()
+                                    selectedLiveChannel = null
+                                    fullscreenLive = false
+                                }
+                                currentTab = idx
+                            },
+                            icon = { Icon(p.second, null, modifier = Modifier.size(20.dp)) },
+                            label = {
+                                Text(
+                                    p.first,
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = OrangeMain,
+                                selectedTextColor = OrangeMain,
+                                indicatorColor = Color.Transparent,
+                                unselectedIconColor = Color.Gray,
+                                unselectedTextColor = Color.Gray,
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -996,6 +1014,7 @@ fun MastvMobileApp() {
                     exoPlayer,
                     apiCache,
                     catalogCache,
+                    isFullscreen = isVodFullscreen,
                     onFullscreenChange = { isVodFullscreen = it },
                 )
                 1 -> LiveTvScreen(
@@ -1034,6 +1053,7 @@ fun MastvMobileApp() {
                     exoPlayer,
                     apiCache,
                     catalogCache,
+                    isFullscreen = isVodFullscreen,
                     onFullscreenChange = { isVodFullscreen = it },
                 )
                 4 -> SettingsScreen(username, expText, daysLeft, consText, selectedServer.name, accountType, prefs, apiCache) {
@@ -1135,7 +1155,6 @@ fun LiveTvScreen(
     onEnterPip: () -> Unit,
 ) {
     val context = LocalContext.current
-    val activity = context as? Activity
     var cats by remember { mutableStateOf<List<CategoryItem>>(emptyList()) }
     var activeCat by remember { mutableStateOf<CategoryItem?>(null) }
     var channels by remember { mutableStateOf<List<StreamItem>>(emptyList()) }
@@ -1174,24 +1193,6 @@ fun LiveTvScreen(
     fun showLiveControls() {
         controlsVisible = true
         lastControlInteraction = System.currentTimeMillis()
-    }
-
-    DisposableEffect(fullscreen) {
-        val window = activity?.window
-        val controller = window?.let { WindowInsetsControllerCompat(it, it.decorView) }
-        if (fullscreen) {
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-            controller?.systemBarsBehavior =
-                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller?.hide(WindowInsetsCompat.Type.systemBars())
-        } else {
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            controller?.show(WindowInsetsCompat.Type.systemBars())
-        }
-        onDispose {
-            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            controller?.show(WindowInsetsCompat.Type.systemBars())
-        }
     }
 
     fun changeAspectRatio() {

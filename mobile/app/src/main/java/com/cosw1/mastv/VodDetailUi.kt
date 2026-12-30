@@ -1,9 +1,7 @@
 package com.cosw1.mastv
 
-import android.app.Activity
 import android.app.DownloadManager
 import android.content.Context
-import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Environment
 import android.widget.Toast
@@ -31,8 +29,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,6 +59,7 @@ fun FastVodHomeScreen(
     player: ExoPlayer,
     apiCache: SessionApiCache,
     catalogCache: SessionCatalogCache,
+    isFullscreen: Boolean,
     onFullscreenChange: (Boolean) -> Unit,
 ) {
     var isSeries by remember { mutableStateOf(isDramaOnly) }
@@ -191,7 +188,18 @@ fun FastVodHomeScreen(
     BackHandler(enabled = showCategoryDrawer) { showCategoryDrawer = false }
 
     selectedItem?.let { item ->
-        FastMovieDetailScreen(dns, user, pass, item, item.isSeries, player, apiCache, autoPlayOnOpen = isDramaOnly, onFullscreenChange = onFullscreenChange) {
+        FastMovieDetailScreen(
+            dns,
+            user,
+            pass,
+            item,
+            item.isSeries,
+            player,
+            apiCache,
+            autoPlayOnOpen = isDramaOnly,
+            isFullscreen = isFullscreen,
+            onFullscreenChange = onFullscreenChange,
+        ) {
             player.stop()
             selectedItem = null
         }
@@ -464,12 +472,12 @@ fun FastMovieDetailScreen(
     player: ExoPlayer,
     apiCache: SessionApiCache,
     autoPlayOnOpen: Boolean = false,
+    isFullscreen: Boolean,
     onFullscreenChange: (Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
     val ctx = LocalContext.current
     var isPlaying by remember { mutableStateOf(false) }
-    var isFullscreen by remember { mutableStateOf(false) }
     var isPaused by remember { mutableStateOf(false) }
     var controlsVisible by remember { mutableStateOf(true) }
     var lastInteraction by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -558,31 +566,11 @@ fun FastMovieDetailScreen(
     }
 
     fun toggleFullscreen(full: Boolean) {
-        isFullscreen = full
         onFullscreenChange(full)
         showControls()
-        (ctx as? Activity)?.requestedOrientation = if (full) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
     }
 
     BackHandler(enabled = isFullscreen) { toggleFullscreen(false) }
-
-    DisposableEffect(isFullscreen) {
-        val window = (ctx as? Activity)?.window
-        val controller = window?.let { WindowInsetsControllerCompat(it, it.decorView) }
-        if (isFullscreen) {
-            controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller?.hide(WindowInsetsCompat.Type.systemBars())
-        } else {
-            controller?.show(WindowInsetsCompat.Type.systemBars())
-        }
-        onDispose {
-            controller?.show(WindowInsetsCompat.Type.systemBars())
-            if (isFullscreen) {
-                (ctx as? Activity)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                onFullscreenChange(false)
-            }
-        }
-    }
 
     fun startPlayback(url: String) {
         showControls()
