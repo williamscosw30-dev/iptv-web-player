@@ -306,6 +306,26 @@ fun MastvMobileApp() {
         var expandedSrv by remember { mutableStateOf(false) }
 
         if (loading) {
+            Column(
+                Modifier.fillMaxSize().background(BgDark).padding(32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Box(Modifier.background(OrangeMain, RoundedCornerShape(18.dp)).padding(horizontal = 24.dp, vertical = 10.dp)) {
+                    Text("MASTV", fontSize = 28.sp, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic, color = Color.White)
+                }
+                Spacer(Modifier.height(28.dp))
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = OrangeMain,
+                    trackColor = Color(0xFF292929),
+                )
+                Spacer(Modifier.height(18.dp))
+                Text(syncMessage, color = Color.White, fontWeight = FontWeight.Bold)
+            }
+            return
+        }
+
         val glowTransition = rememberInfiniteTransition(label = "tv-login-glow")
         val glowAlpha by glowTransition.animateFloat(
             initialValue = 0.16f,
@@ -347,42 +367,6 @@ fun MastvMobileApp() {
                     Text("Entretenimiento sin límites en tu televisor", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(6.dp))
                     Text("Navega con tu control remoto por canales en vivo, deportes y estrenos.", color = Color(0xFFB8BCC8), fontSize = 13.sp)
-                    Spacer(Modifier.height(20.dp))
-                    SavedAccountsSection(
-                        accounts = savedAccounts,
-                        onSelect = { account ->
-                            val server = ServerOption(account.serverName, account.serverUrl)
-                            selectedServer = server
-                            username = account.username
-                            password = account.password
-                            formTransition++
-                            loginError = null
-                            if (account.expDateMillis != null && account.expDateMillis < System.currentTimeMillis()) {
-                                loginError = LoginBannerError(
-                                    "Tu cuenta venció el ${formatExpiration(account.expDateMillis)}. Renueva tu suscripción para continuar.",
-                                    LoginErrorType.EXPIRED
-                                )
-                            } else {
-                                scope.launch { authenticateAndLogin(server, account.username, account.password) }
-                            }
-                        },
-                        onDelete = { account ->
-                            savedAccounts = savedAccounts.filterNot { it.serverUrl == account.serverUrl && it.username == account.username }
-                            persistSavedAccounts(prefs, savedAccounts)
-                            if (prefs.getString("server_url", null) == account.serverUrl &&
-                                prefs.getString("user", null) == account.username
-                            ) {
-                                prefs.edit().remove("user").remove("pass").remove("server_url").apply()
-                                restoringSession = false
-                            }
-                        },
-                        onAdd = {
-                            username = ""
-                            password = ""
-                            formTransition++
-                            loginError = null
-                        }
-                    )
                 }
                 Column(
                     modifier = Modifier
@@ -396,96 +380,6 @@ fun MastvMobileApp() {
                 ) {
                     Text("Acceso a tu cuenta", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.ExtraBold)
                     Spacer(Modifier.height(16.dp))
-                    Box(Modifier.fillMaxWidth()) {
-                        OutlinedButton(
-                            onClick = { expandedSrv = true },
-                            modifier = Modifier.fillMaxWidth().height(54.dp).tvFocusAffordance(shape = RoundedCornerShape(12.dp), focusedScale = 1.03f),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, OrangeMain)
-                        ) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text("Servidor: ${selectedServer.name}", color = Color.White, fontWeight = FontWeight.Bold)
-                                Icon(Icons.Default.ArrowDropDown, null, tint = OrangeMain)
-                            }
-                        }
-                        DropdownMenu(expanded = expandedSrv, onDismissRequest = { expandedSrv = false }, modifier = Modifier.background(CardDark)) {
-                            servers.forEach { srv ->
-                                DropdownMenuItem(
-                                    text = { Text(srv.name, color = Color.White) },
-                                    modifier = Modifier.tvFocusAffordance(),
-                                    onClick = {
-                                        selectedServer = srv
-                                        prefs.edit().putString("server_url", srv.url).apply()
-                                        expandedSrv = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(14.dp))
-                    AnimatedContent(
-                        targetState = formTransition,
-                        transitionSpec = { (fadeIn() + slideInVertically { it / 10 }) togetherWith fadeOut() },
-                        label = "login-form-transition"
-                    ) {
-                        Column {
-                            OutlinedTextField(
-                                value = username,
-                                onValueChange = { username = it },
-                                label = { Text("Cuenta") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth().offset { IntOffset(accountShake.value.roundToInt(), 0) },
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                            Spacer(Modifier.height(12.dp))
-                            OutlinedTextField(
-                                value = password,
-                                onValueChange = { password = it },
-                                label = { Text("Contraseña") },
-                                singleLine = true,
-                                visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                                trailingIcon = {
-                                    IconButton(onClick = { showPass = !showPass }, modifier = Modifier.tvFocusAffordance(shape = CircleShape)) {
-                                        Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility, null)
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth().offset { IntOffset(passwordShake.value.roundToInt(), 0) },
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(16.dp))
-                    LoginErrorBanner(loginError)
-                    Spacer(Modifier.height(14.dp))
-                    Button(
-                        onClick = { scope.launch { authenticateAndLogin(selectedServer, username, password) } },
-                        enabled = !loginBusy && username.isNotBlank() && password.isNotBlank(),
-                        colors = ButtonDefaults.buttonColors(containerColor = OrangeMain),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().height(54.dp).tvFocusAffordance(shape = RoundedCornerShape(12.dp), focusedScale = 1.04f)
-                    ) {
-                        AnimatedContent(targetState = loginBusy, label = "login-button-content") { busy ->
-                            if (busy) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(22.dp))
-                            else Text("Iniciar Sesión", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White)
-                        }
-                    }
-                    if (loginBusy) {
-                        Spacer(Modifier.height(10.dp))
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = OrangeMain, trackColor = Color(0xFF292929))
-                        Spacer(Modifier.height(6.dp))
-                        Text(syncMessage, color = Color.LightGray, fontSize = 12.sp)
-                    }
-                }
-            }
-        }
-            return
-        }
-
-        Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-            Box(Modifier.background(OrangeMain, RoundedCornerShape(18.dp)).padding(horizontal = 24.dp, vertical = 10.dp)) {
-                Text("MASTV", fontSize = 28.sp, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic, color = Color.White)
-            }
-            Spacer(Modifier.height(24.dp))
             Box(Modifier.fillMaxWidth()) {
                 OutlinedButton(onClick = { expandedSrv = true }, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, OrangeMain)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -570,6 +464,8 @@ fun MastvMobileApp() {
                 },
                 enabled = !loading && username.isNotBlank() && password.isNotBlank(), colors = ButtonDefaults.buttonColors(containerColor = OrangeMain), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().height(52.dp)
             ) { Text("Iniciar Sesión", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White) }
+                }
+            }
         }
         return
     }
