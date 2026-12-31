@@ -1,6 +1,15 @@
 let session = { server: 'srv1', dns: '', username: '', password: '', info: {} };
 let homeType = 'vod', homeItems = [], liveChannels = [], dramaItems = [], hls = null, heroIdx = 0;
 let selectedHomeCategoryId = null, heroSlides = [], heroPointerStart = null, heroPaused = false;
+const savedAccountsStorageKey = 'iptv_saved_accounts';
+let savedAccounts = [];
+
+class LoginValidationError extends Error {
+    constructor(code) {
+        super(code);
+        this.code = code;
+    }
+}
 
 const tabCache = {
     vodCategories: null,
@@ -28,7 +37,12 @@ const platformBrands = [
 ];
 
 window.addEventListener('DOMContentLoaded', () => {
-    const s = JSON.parse(localStorage.getItem('iptv_creds') || 'null');
+    let s = null;
+    try {
+        s = JSON.parse(localStorage.getItem('iptv_creds') || 'null');
+    } catch {
+        localStorage.removeItem('iptv_creds');
+    }
     const savedServer = localStorage.getItem('iptv_server') || s?.server;
     if (savedServer && document.querySelector(`#server option[value="${CSS.escape(savedServer)}"]`)) {
         document.getElementById('server').value = savedServer;
@@ -37,8 +51,153 @@ window.addEventListener('DOMContentLoaded', () => {
         document.getElementById('username').value = s.username || '';
         document.getElementById('password').value = s.password || '';
     }
+    savedAccounts = loadSavedAccounts();
+    renderSavedAccounts();
     initWebSettings();
 });
+
+function loadSavedAccounts() {
+    try {
+        const accounts = JSON.parse(localStorage.getItem(savedAccountsStorageKey) || '[]');
+        return Array.isArray(accounts) ? accounts.filter(account =>
+            account && typeof account.server === 'string'
+            && typeof account.username === 'string' && account.username.trim()
+            && typeof account.password === 'string'
+        ) : [];
+    } catch {
+        return [];
+    }
+}
+
+function persistSavedAccounts() {
+    localStorage.setItem(savedAccountsStorageKey, JSON.stringify(savedAccounts));
+}
+
+function renderSavedAccounts() {
+    const list = document.getElementById('saved-accounts-list');
+    if (!list) return;
+    list.replaceChildren();
+    savedAccounts.forEach((account) => {
+        const card = document.createElement('div');
+        card.className = 'flex min-w-0 shrink-0 items-center rounded-xl border border-zinc-700 bg-[#1e1e1e] transition-colors hover:border-[#ff5500]';
+
+        const select = document.createElement('button');
+        select.type = 'button';
+        select.className = 'min-w-0 px-3 py-2 text-left';
+        select.setAttribute('aria-label', `Iniciar sesión como ${account.username}`);
+        const user = document.createElement('span');
+        user.className = 'block max-w-40 truncate text-xs font-bold text-white';
+        user.textContent = account.username;
+        const server = document.createElement('span');
+        server.className = 'block max-w-40 truncate text-[10px] text-zinc-400';
+        server.textContent = document.querySelector(`#server option[value="${CSS.escape(account.server)}"]`)?.textContent || account.server;
+        select.append(user, server);
+        select.addEventListener('click', () => {
+            document.getElementById('server').value = account.server;
+            localStorage.setItem('iptv_server', account.server);
+            document.getElementById('username').value = account.username;
+            document.getElementById('password').value = account.password;
+            document.getElementById('login-form').requestSubmit();
+        });
+
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'px-3 py-3 text-zinc-400 transition-colors hover:text-red-400';
+        remove.setAttribute('aria-label', `Eliminar cuenta ${account.username}`);
+        remove.innerHTML = '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
+        remove.addEventListener('click', () => {
+            savedAccounts = savedAccounts.filter(item =>
+                item.server !== account.server || item.username !== account.username
+            );
+            persistSavedAccounts();
+            renderSavedAccounts();
+        });
+
+        card.append(select, remove);
+        list.append(card);
+    });
+
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'shrink-0 rounded-xl border border-dashed border-zinc-700 px-3 py-2 text-xs font-bold text-zinc-300 transition-colors hover:border-[#ff5500] hover:text-white';
+    add.textContent = '+ Agregar cuenta';
+    add.addEventListener('click', () => {
+        document.getElementById('username').value = '';
+        document.getElementById('password').value = '';
+        document.getElementById('username').focus();
+    });
+    list.append(add);
+}
+
+function parseXtreamExpirationMillis(raw) {
+    if (raw == null) return null;
+    const value = String(raw).trim();
+    if (!value || value.toLowerCase() === 'null') return null;
+    if (/^-?\d+$/.test(value)) {
+        const seconds = Number(value);
+        if (!Number.isSafeInteger(seconds)) throw new LoginValidationError('invalid');
+        if (seconds === 0) return null;
+        const milliseconds = seconds * 1000;
+        if (!Number.isSafeInteger(milliseconds) || !Number.isFinite(new Date(milliseconds).getTime())) {
+            throw new LoginValidationError('invalid');
+        }
+        return milliseconds;
+    }
+
+    const slashDate = value.match(/^(\d{2})\/(\d{2})\/(\d{4})(?: (\d{2}):(\d{2}))?$/)
+        || value.match(/^(\d{2})-(\d{2})-(\d{4}) (\d{2}):(\d{2})$/);
+    if (slashDate) {
+        const [, day, month, year, hour = '00', minute = '00'] = slashDate;
+        const date = new Date(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute));
+        if (date.getFullYear() !== Number(year) || date.getMonth() !== Number(month) - 1
+            || date.getDate() !== Number(day) || date.getHours() !== Number(hour)
+            || date.getMinutes() !== Number(minute)) throw new LoginValidationError('invalid');
+        return date.getTime();
+    }
+
+    const isoDate = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})?)?$/);
+    if (isoDate) {
+        const date = new Date(0);
+        date.setUTCFullYear(Number(isoDate[1]), Number(isoDate[2]) - 1, Number(isoDate[3]));
+        if (date.getUTCFullYear() !== Number(isoDate[1])
+            || date.getUTCMonth() !== Number(isoDate[2]) - 1
+            || date.getUTCDate() !== Number(isoDate[3])) throw new LoginValidationError('invalid');
+        const timestamp = Date.parse(value);
+        if (Number.isFinite(timestamp)) return timestamp;
+    }
+    throw new LoginValidationError('invalid');
+}
+
+function validateLoginInfo(data) {
+    if (data?.error) throw new LoginValidationError('server');
+    const info = data?.user_info;
+    if (!info || typeof info !== 'object' || Array.isArray(info)) throw new LoginValidationError('invalid');
+    if (Number(info.auth) !== 1) throw new LoginValidationError('credentials');
+    if (typeof info.status !== 'string' || info.status.trim().toLowerCase() !== 'active') {
+        throw new LoginValidationError('inactive');
+    }
+    const expirationMillis = parseXtreamExpirationMillis(info.exp_date);
+    if (expirationMillis != null && expirationMillis < Date.now()) throw new LoginValidationError('expired');
+    if (typeof data.stream_base !== 'string' || !data.stream_base.trim()) throw new LoginValidationError('invalid');
+    return { info, expirationMillis };
+}
+
+function friendlyLoginError(error) {
+    if (error instanceof LoginValidationError) {
+        switch (error.code) {
+            case 'credentials': return 'Usuario o contraseña incorrectos. Revisa tus datos e intenta nuevamente.';
+            case 'expired': return 'Tu cuenta venció. Renueva tu suscripción para continuar.';
+            case 'inactive': return 'La cuenta no está activa. Revisa el estado de tu suscripción con tu proveedor.';
+            case 'invalid': return 'No se pudieron validar los datos de la cuenta. Revisa la información e inténtalo nuevamente.';
+            case 'offline': return 'Sin conexión a internet. Verifica tu conexión e intenta de nuevo.';
+            case 'server': return 'No fue posible conectar con el servidor. Intenta más tarde.';
+        }
+    }
+    if (!navigator.onLine || error instanceof TypeError) {
+        return 'Sin conexión a internet. Verifica tu conexión e intenta de nuevo.';
+    }
+    return 'No fue posible validar o sincronizar tu cuenta. Intenta más tarde.';
+}
 
 document.getElementById('server').addEventListener('change', (event) => {
     localStorage.setItem('iptv_server', event.target.value);
@@ -59,7 +218,10 @@ async function callApi(params = {}) {
     if (apiResponseCache.has(cacheKey)) return apiResponseCache.get(cacheKey);
     const r = await fetch('api.php', { method: 'POST', body: fd });
     const data = await r.json();
-    apiResponseCache.set(cacheKey, data);
+    if (r.ok && !data?.error
+        && !(Object.keys(params).length === 0 && data?.user_info && Number(data.user_info.auth) !== 1)) {
+        apiResponseCache.set(cacheKey, data);
+    }
     return data;
 }
 
@@ -91,42 +253,57 @@ document.getElementById('login-form').onsubmit = async (e) => {
     session.username = document.getElementById('username').value.trim();
     session.password = document.getElementById('password').value.trim();
     try {
+        if (!navigator.onLine) throw new LoginValidationError('offline');
         const data = await callApi();
-        if (data.user_info && data.user_info.auth == 1) {
-            session.dns = data.stream_base; session.info = data.user_info;
-            const syncScreen = document.getElementById('sync-screen');
-            syncScreen.classList.remove('hidden');
-            syncScreen.classList.add('flex');
-            const syncSteps = [
-                { label: 'Descargando categorías...', actions: ['get_vod_categories', 'get_series_categories', 'get_live_categories'] },
-                { label: 'Descargando películas...', actions: ['get_vod_streams'] },
-                { label: 'Descargando series...', actions: ['get_series'] },
-                { label: 'Descargando canales en vivo...', actions: ['get_live_streams'] },
-            ];
-            for (const [index, step] of syncSteps.entries()) {
-                document.getElementById('sync-message').textContent = step.label;
-                document.getElementById('sync-progress').style.width = `${8 + ((index + 1) * 23)}%`;
-                for (const action of step.actions) {
-                    await drainApi({ action });
-                }
+        const { info } = validateLoginInfo(data);
+        session.dns = data.stream_base;
+        session.info = info;
+        const syncScreen = document.getElementById('sync-screen');
+        syncScreen.classList.remove('hidden');
+        syncScreen.classList.add('flex');
+        const syncSteps = [
+            { label: 'Descargando categorías...', actions: ['get_vod_categories', 'get_series_categories', 'get_live_categories'] },
+            { label: 'Descargando películas...', actions: ['get_vod_streams'] },
+            { label: 'Descargando series...', actions: ['get_series'] },
+            { label: 'Descargando canales en vivo...', actions: ['get_live_streams'] },
+        ];
+        for (const [index, step] of syncSteps.entries()) {
+            document.getElementById('sync-message').textContent = step.label;
+            document.getElementById('sync-progress').style.width = `${8 + ((index + 1) * 23)}%`;
+            for (const action of step.actions) {
+                await drainApi({ action });
             }
-            if (document.getElementById('remember-me').checked) {
-                localStorage.setItem('iptv_creds', JSON.stringify({
-                    username: session.username,
-                    password: session.password,
-                    server: session.server,
-                }));
-            }
-            fillAccountCard();
-            showAccountStatus();
-            document.getElementById('login-screen').classList.add('hidden');
-            document.getElementById('app-screen').classList.remove('hidden');
-            syncScreen.classList.add('hidden');
-            syncScreen.classList.remove('flex');
-            switchHomeSub('vod');
-        } else throw new Error(data.error || 'Usuario o contraseña incorrectos');
+        }
+        const account = {
+            server: session.server,
+            username: session.username,
+            password: session.password,
+            expDateMillis: parseXtreamExpirationMillis(info.exp_date),
+        };
+        savedAccounts = savedAccounts.filter(item =>
+            item.server !== account.server || item.username !== account.username
+        );
+        savedAccounts.push(account);
+        persistSavedAccounts();
+        renderSavedAccounts();
+        if (document.getElementById('remember-me').checked) {
+            localStorage.setItem('iptv_creds', JSON.stringify({
+                username: session.username,
+                password: session.password,
+                server: session.server,
+            }));
+        } else {
+            localStorage.removeItem('iptv_creds');
+        }
+        fillAccountCard();
+        showAccountStatus();
+        document.getElementById('login-screen').classList.add('hidden');
+        document.getElementById('app-screen').classList.remove('hidden');
+        syncScreen.classList.add('hidden');
+        syncScreen.classList.remove('flex');
+        switchHomeSub('vod');
     } catch (ex) {
-        err.textContent = ex.message; err.classList.remove('hidden');
+        err.textContent = friendlyLoginError(ex); err.classList.remove('hidden');
         const syncScreen = document.getElementById('sync-screen');
         syncScreen.classList.add('hidden');
         syncScreen.classList.remove('flex');
@@ -136,8 +313,8 @@ document.getElementById('login-form').onsubmit = async (e) => {
 function showAccountStatus() {
     const info = session.info;
     const modal = document.getElementById('account-modal');
-    const expSeconds = Number(info.exp_date);
-    const expiresAt = expSeconds > 0 ? new Date(expSeconds * 1000) : null;
+    const expirationMillis = parseXtreamExpirationMillis(info.exp_date);
+    const expiresAt = expirationMillis == null ? null : new Date(expirationMillis);
     const sameLocalDay = expiresAt && expiresAt.getFullYear() === new Date().getFullYear()
         && expiresAt.getMonth() === new Date().getMonth()
         && expiresAt.getDate() === new Date().getDate();
@@ -178,8 +355,9 @@ function fillAccountCard() {
     document.getElementById('set-username').textContent = i.username;
     document.getElementById('set-status').textContent = String(i.is_trial) === '1' ? 'CUENTA DEMO' : 'ACTIVA';
     document.getElementById('set-cons').textContent = `${i.active_cons || 0}/${i.max_connections || 1}`;
-    if (i.exp_date) {
-        const expMs = i.exp_date * 1000;
+    const expirationMillis = parseXtreamExpirationMillis(i.exp_date);
+    if (expirationMillis != null) {
+        const expMs = expirationMillis;
         document.getElementById('set-exp').textContent = new Intl.DateTimeFormat('es', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(expMs));
         const remaining = Math.max(0, Math.ceil((expMs - Date.now()) / 86400000));
         document.getElementById('set-days').textContent = remaining === 0 ? 'HOY' : remaining;
@@ -573,15 +751,65 @@ function renderLiveChannels(list) {
 }
 document.getElementById('live-search').oninput = (e) => renderLiveChannels(liveChannels.filter(c => (c.name || '').toLowerCase().includes(e.target.value.toLowerCase())));
 function playLive(ch) {
-    const v = document.getElementById('video-player'), url = `${session.dns}/live/${session.username}/${session.password}/${ch.stream_id}.ts`;
-    document.getElementById('live-badge').textContent = 'EN VIVO: ' + ch.name;
+    const v = document.getElementById('video-player');
+    const hlsUrl = `${session.dns}/live/${session.username}/${session.password}/${ch.stream_id}.m3u8`;
+    const tsUrl = hlsUrl.replace(/\.m3u8(?=[?#]|$)/i, ".ts");
+    const badge = document.getElementById('live-badge');
+    let fallbackAttempted = false;
+    v.onerror = null;
+    v.onplaying = () => { badge.textContent = 'EN VIVO: ' + ch.name; };
+    badge.textContent = 'Conectando: ' + ch.name;
     if (hls) hls.destroy();
-    if (Hls.isSupported()) { hls = new Hls(); hls.loadSource(url); hls.attachMedia(v); hls.on(Hls.Events.MANIFEST_PARSED, () => v.play()); }
-    else { v.src = url; v.play(); }
+    const fallbackToTs = () => {
+        if (fallbackAttempted) return false;
+        fallbackAttempted = true;
+        if (hls) {
+            hls.destroy();
+            hls = null;
+        }
+        v.onerror = () => { badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible'; };
+        v.src = tsUrl;
+        v.play().catch(() => { badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible'; });
+        return true;
+    };
+    if (Hls.isSupported()) {
+        const player = hls = new Hls();
+        player.loadSource(hlsUrl);
+        player.attachMedia(v);
+        player.on(Hls.Events.MANIFEST_PARSED, () => {
+            badge.textContent = 'EN VIVO: ' + ch.name;
+            v.play();
+        });
+        player.on(Hls.Events.ERROR, (_, data) => {
+            if (hls !== player) return;
+            if (data.fatal) {
+                if (!fallbackToTs()) badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible';
+            }
+        });
+    } else {
+        v.onerror = () => {
+            if (!fallbackToTs()) badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible';
+        };
+        v.src = hlsUrl;
+        v.play().catch(() => { badge.textContent = 'No se pudo reproducir: canal caído o formato no compatible'; });
+    }
 }
-let sportsMatches = [], sportsSub = "horario", selectedDayOffset = 0;
+let sportsMatches = [], sportsSub = "horario", selectedDayOffset = 0, sportsAvailableChannels = [];
 const reminderStorageKey = "iptv_sports_reminders";
 const reminderTimers = new Map();
+const sportsScheduleCache = new Map();
+const sportsStandingsCache = new Map();
+let sportDetailTimer = null;
+const sportsLeagues = [
+    ["soccer/eng.1", "England"], ["soccer/esp.1", "Spain"], ["soccer/ita.1", "Italy"],
+    ["soccer/ger.1", "Germany"], ["soccer/fra.1", "France"], ["soccer/por.1", "Portugal"],
+    ["soccer/eng.2", "England"], ["soccer/uefa.champions", "Europe"],
+    ["soccer/conmebol.libertadores", "South America"], ["soccer/conmebol.sudamericana", "South America"],
+    ["soccer/arg.1", "Argentina"], ["soccer/bra.1", "Brazil"], ["soccer/col.1", "Colombia"],
+    ["soccer/chi.1", "Chile"], ["soccer/uru.1", "Uruguay"], ["soccer/ecu.1", "Ecuador"], ["soccer/per.1", "Peru"],
+    ["basketball/nba", "USA"], ["basketball/euroleague", "Europe"], ["basketball/bra.1", "Brazil"],
+    ["football/nfl", "USA"], ["mma/ufc", "International"]
+].map(([path, country]) => ({ path, country }));
 
 function escapeHtml(value) {
     return String(value ?? "").replace(/[&<>"']/g, char => ({
@@ -647,6 +875,65 @@ async function fetchChannelEpg(channel) {
     return fallback?.epg_listings || [];
 }
 
+async function fetchEspnSchedules() {
+    const dates = Array.from({ length: 7 }, (_, offset) => {
+        const day = new Date();
+        day.setHours(0, 0, 0, 0);
+        day.setDate(day.getDate() + offset);
+        return `${day.getFullYear()}${String(day.getMonth() + 1).padStart(2, "0")}${String(day.getDate()).padStart(2, "0")}`;
+    });
+    const missingDates = dates.filter(date => !sportsScheduleCache.has(date));
+    const requests = missingDates.flatMap(date => sportsLeagues.map(league => ({ date, league })));
+    const results = await mapWithConcurrency(requests, 8, async ({ date, league }) => {
+        let timeout;
+        try {
+            const controller = new AbortController();
+            timeout = setTimeout(() => controller.abort(), 12000);
+            const response = await fetch(`sports.php?league=${encodeURIComponent(league.path)}&date=${date}`, { signal: controller.signal });
+            if (!response.ok) throw new Error(`ESPN HTTP ${response.status}`);
+            const payload = await response.json();
+            const competitionName = payload.leagues?.[0]?.name || league.path.split("/")[1];
+            return { date, events: (payload.events || []).map(event => {
+                const start = Date.parse(event.date);
+                if (!Number.isFinite(start)) return null;
+                const competition = event.competitions?.[0] || {};
+                const competitors = competition.competitors || [];
+                const home = competitors.find(item => item.homeAway === "home") || competitors[0];
+                const away = competitors.find(item => item.homeAway === "away") || competitors[1];
+                const homeTeam = home?.team?.displayName || home?.athlete?.displayName || home?.displayName || "";
+                const awayTeam = away?.team?.displayName || away?.athlete?.displayName || away?.displayName || "";
+                const title = homeTeam && awayTeam ? `${homeTeam} vs ${awayTeam}` : event.name;
+                if (!title) return null;
+                const venue = competition.venue;
+                return {
+                    id: `espn:${event.id}`, ch: null, title, league: competitionName, leaguePath: league.path,
+                    country: league.country, homeTeam, awayTeam,
+                    homeLogo: home?.team?.logo || home?.athlete?.logo || home?.logo || "",
+                    awayLogo: away?.team?.logo || away?.athlete?.logo || away?.logo || "",
+                    leagueLogo: payload.leagues?.[0]?.logos?.[0]?.href || "",
+                    start, end: NaN, state: event.status?.type?.state || "",
+                    round: competition.notes?.[0]?.headline || event.week?.text || "",
+                    venue: [venue?.fullName, venue?.address?.city].filter(Boolean).join(" · ")
+                };
+            }).filter(Boolean) };
+        } catch (error) {
+            console.warn(`ESPN schedule request failed for ${league.path} ${date}`, error);
+            return { date, events: [] };
+        } finally {
+            clearTimeout(timeout);
+        }
+    });
+    const byDate = new Map();
+    results.forEach(result => {
+        if (!byDate.has(result.date)) byDate.set(result.date, []);
+        byDate.get(result.date).push(...result.events);
+    });
+    byDate.forEach((events, date) => sportsScheduleCache.set(date,
+        [...new Map(events.map(event => [event.id, event])).values()].sort((a, b) => a.start - b.start)));
+    return [...new Map(dates.flatMap(date => sportsScheduleCache.get(date) || [])
+        .map(event => [event.id, event])).values()].sort((a, b) => a.start - b.start);
+}
+
 async function mapWithConcurrency(items, concurrency, callback) {
     const results = new Array(items.length);
     let next = 0;
@@ -663,42 +950,33 @@ async function initPartidos() {
     const box = document.getElementById("sports-channels");
     box.innerHTML = "<p class=\"text-center text-zinc-500 text-xs py-8\">Cargando horarios deportivos del servidor...</p>";
     try {
-        const cats = await callApi({ action: "get_live_categories" });
-        if (!Array.isArray(cats)) throw new Error(cats?.error || "No se pudieron cargar las categorías deportivas");
-        const sportCats = cats.filter(c => /evento|deport|sport|futbol|football|soccer|espn|fox|liga|nba|nfl|uefa|bein/i.test(c.category_name || ""));
-        const channelGroups = await Promise.all(sportCats.map(async category => {
-            const list = await callApi({ action: "get_live_streams", category_id: category.category_id });
-            if (!Array.isArray(list)) throw new Error(list?.error || `No se pudieron cargar los canales de ${category.category_name}`);
-            return list.map(channel => ({ ...channel, _cat: category.category_name }));
-        }));
-        const channels = channelGroups.flat();
-        if (!channels.length) {
-            sportsMatches = [];
-            tabCache.sportsInitialized = true;
-            renderSportsView();
-            return;
+        let channelGroups = [];
+        try {
+            const cats = await callApi({ action: "get_live_categories" });
+            if (!Array.isArray(cats)) throw new Error(cats?.error || "No se pudieron cargar las categorías deportivas");
+            const sportCats = cats.filter(c => /evento|deport|sport|futbol|football|soccer|espn|fox|liga|nba|nfl|uefa|bein|tyc|win|goltv|tnt/i.test(c.category_name || ""));
+            channelGroups = await Promise.all(sportCats.map(async category => {
+                try {
+                    const list = await callApi({ action: "get_live_streams", category_id: category.category_id });
+                    if (!Array.isArray(list)) throw new Error(list?.error || `No se pudieron cargar los canales de ${category.category_name}`);
+                    return list.map(channel => ({ ...channel, _cat: category.category_name }));
+                } catch (error) {
+                    console.warn(`Xtream channel lookup failed for ${category.category_name}`, error);
+                    return [];
+                }
+            }));
+        } catch (error) {
+            console.warn("Xtream sports channel lookup failed; trying ESPN", error);
         }
-
-        let failedLookups = 0;
-        const schedules = await mapWithConcurrency(channels, 6, async channel => {
-            try {
-                const listings = await fetchChannelEpg(channel);
-                return parseSportEvents(channel, listings);
-            } catch {
-                failedLookups++;
-                return [];
-            }
-        });
-        sportsMatches = schedules.flat().sort((a, b) => a.start - b.start);
-        if (!sportsMatches.length && failedLookups === channels.length) {
-            throw new Error("El servidor no pudo proporcionar la guía de programación deportiva");
-        }
+        const channels = [...channelGroups.flat(), ...liveChannels];
+        sportsAvailableChannels = [...new Map(channels.map(channel => [String(channel.stream_id ?? channel.id), channel])).values()];
+        sportsMatches = await fetchEspnSchedules();
         scheduleReminderNotifications();
         buildDaysBar();
         tabCache.sportsInitialized = true;
         renderSportsView();
     } catch (error) {
-        box.innerHTML = `<div class="text-center text-zinc-400 text-xs py-8"><p>${escapeHtml(error.message || "No se pudo cargar la programación")}</p><button onclick="initPartidos()" class="mt-3 rounded-lg bg-[#ff5e00] px-4 py-2 font-bold text-white">Reintentar</button></div>`;
+        box.innerHTML = `<div class="text-center text-zinc-400 text-xs py-8"><p>${escapeHtml(error.message || "No hay partidos disponibles en los próximos 7 días")}</p><button onclick="initPartidos()" class="mt-3 rounded-lg bg-[#FF6B00] px-4 py-2 font-bold text-white">Reintentar</button></div>`;
     }
 }
 
@@ -707,7 +985,7 @@ function switchSportsSub(sub) {
     ["horario", "ligas", "dias"].forEach(t => {
         const el = document.getElementById("sp-tab-" + t);
         const active = t === sub;
-        el.className = active ? "pb-2.5 border-b-2 border-[#ff5e00] text-[#ff5e00]" : "pb-2.5 border-b-2 border-transparent text-zinc-400";
+        el.className = active ? "pb-2.5 border-b-2 border-[#FF6B00] text-[#FF6B00]" : "pb-2.5 border-b-2 border-transparent text-zinc-400";
     });
     document.getElementById("sports-days-bar").classList.toggle("hidden", sub !== "dias");
     renderSportsView();
@@ -724,7 +1002,7 @@ function buildDaysBar() {
         const label = i === 0 ? "Hoy" : (i === 1 ? "Mañana" : daysNames[d.getDay()]);
         const dateStr = String(d.getDate()).padStart(2, "0") + "/" + String(d.getMonth() + 1).padStart(2, "0");
         const btn = document.createElement("button");
-        btn.className = `px-3.5 py-2 rounded-xl border text-center shrink-0 transition ${i === selectedDayOffset ? "bg-[#ff5e00] border-[#ff5e00] text-white shadow-lg shadow-orange-950/40" : "bg-[#141414] border-zinc-800 text-zinc-400"}`;
+        btn.className = `px-3.5 py-2 rounded-xl border text-center shrink-0 transition ${i === selectedDayOffset ? "bg-[#FF6B00] border-[#FF6B00] text-white shadow-lg shadow-orange-950/40" : "bg-[#141414] border-zinc-800 text-zinc-400"}`;
         btn.innerHTML = `<span class="block text-xs font-extrabold">${label}</span><span class="block text-[10px] opacity-80">${dateStr}</span>`;
         btn.onclick = () => { selectedDayOffset = i; buildDaysBar(); renderSportsView(); };
         bar.appendChild(btn);
@@ -744,7 +1022,7 @@ function scheduleReminderNotifications() {
         if (delay > 2147483647) return;
         const timer = setTimeout(() => {
             if (Notification.permission === "granted") {
-                new Notification(event.title, { body: `El evento comienza ahora en ${event.ch.name}` });
+                new Notification(event.title, { body: `El evento comienza ahora en ${event.ch?.name || event.league}` });
             }
             reminderTimers.delete(event.id);
         }, delay);
@@ -769,7 +1047,7 @@ async function toggleSportReminder(index, button) {
         }
     }
     localStorage.setItem(reminderStorageKey, JSON.stringify([...reminders]));
-    button.classList.toggle("text-[#ff5e00]", reminders.has(eventId));
+    button.classList.toggle("text-[#FF6B00]", reminders.has(eventId));
     button.classList.toggle("text-zinc-500", !reminders.has(eventId));
     button.setAttribute("aria-pressed", String(reminders.has(eventId)));
     button.title = reminders.has(eventId) ? "Desactivar recordatorio" : "Activar recordatorio";
@@ -791,47 +1069,37 @@ function selectedSportsDateKey() {
 function matchRowHtml(event, reminders) {
     const reminded = reminders.has(event.id);
     const now = Date.now();
-    const isLive = Number.isFinite(event.end) && event.start <= now && event.end > now;
-    const isFinished = Number.isFinite(event.end) && event.end <= now;
-    const badge = isLive
-        ? `<span class="bg-emerald-950 text-emerald-400 border border-emerald-800/60 text-[9px] font-black px-1.5 py-0.5 rounded uppercase">EN VIVO ${Math.max(1, Math.floor((now - event.start) / 60000))}'</span>`
-        : isFinished
-            ? `<span class="text-zinc-500 text-[10px] font-bold">Finalizado</span>`
-            : (() => {
-                const today = new Date();
-                const eventDate = new Date(event.start);
-                const tomorrow = new Date(today);
-                tomorrow.setDate(today.getDate() + 1);
-                const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-                const time = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" }).format(event.start);
-                const dayLabel = sameDay(eventDate, today) ? "Hoy" : sameDay(eventDate, tomorrow) ? "Mañana" : new Intl.DateTimeFormat("es-ES", { weekday: "short", day: "2-digit", month: "2-digit" }).format(event.start);
-                return `<span class="text-[#ff5e00] text-[10px] font-bold">${dayLabel} ${time}</span>`;
-            })();
-    const matchup = event.title.split(/\s+(?:vs\.?|v\.?|contra|[-–—])\s+/i);
+    const isLive = event.state === "in" || (Number.isFinite(event.end) && event.start <= now && event.end > now);
+    const isFinished = event.state === "post" || (Number.isFinite(event.end) && event.end <= now);
+    const eventDate = new Date(event.start);
+    const today = new Date();
+    const tomorrow = new Date();
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    const sameDay = (a, b) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    const dayLabel = sameDay(eventDate, today) ? "Hoy" : sameDay(eventDate, tomorrow) ? "Mañana" : new Intl.DateTimeFormat("es-ES", { day: "2-digit", month: "2-digit" }).format(eventDate);
+    const time = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" }).format(eventDate);
     const eventIndex = sportsMatches.indexOf(event);
-    const center = matchup.length > 1
+    const homeLogo = event.homeLogo ? `<img src="${escapeHtml(event.homeLogo)}" alt="" onerror="this.style.display='none'" class="w-7 h-7 object-contain shrink-0">` : "";
+    const awayLogo = event.awayLogo ? `<img src="${escapeHtml(event.awayLogo)}" alt="" onerror="this.style.display='none'" class="w-7 h-7 object-contain shrink-0">` : "";
+    const center = event.homeTeam && event.awayTeam
         ? `<div class="flex items-center justify-center gap-2 text-xs font-bold text-white min-w-0">
-             <span class="w-7 h-7 rounded-full bg-zinc-800 border border-zinc-700 flex items-center justify-center text-[9px] text-zinc-300 shrink-0">${escapeHtml(matchup[0].trim().slice(0, 2).toUpperCase())}</span>
-             <span class="truncate">${escapeHtml(matchup[0])}</span>
-             <span class="text-zinc-500 text-[10px] shrink-0">vs</span>
-             <span class="truncate">${escapeHtml(matchup.slice(1).join(" vs "))}</span>
-             <span class="w-7 h-7 rounded-full bg-zinc-800 border border-zinc-700 flex items-center justify-center text-[9px] text-zinc-300 shrink-0">${escapeHtml(matchup[1].trim().slice(0, 2).toUpperCase())}</span>
-           </div>`
-        : `<div class="flex items-center justify-center gap-2 text-xs font-extrabold text-white min-w-0">
-             ${event.logo ? `<img src="${escapeHtml(event.logo)}" alt="" onerror="this.style.display='none'" class="w-7 h-7 object-contain rounded-full shrink-0">` : ""}
-             <span class="truncate">${escapeHtml(event.title)}</span>
-           </div>`;
+            ${homeLogo}<span class="truncate">${escapeHtml(event.homeTeam)}</span>
+            <span class="text-zinc-500 text-[10px] shrink-0">vs</span>
+            ${awayLogo}<span class="truncate">${escapeHtml(event.awayTeam)}</span>
+          </div>`
+        : `<div class="truncate text-xs font-extrabold text-white">${escapeHtml(event.title)}</div>`;
     return `
       <div class="py-3 px-1 flex items-center justify-between gap-2 hover:bg-zinc-900/60 transition">
         <button type="button" onclick="openSportDetail(${eventIndex})" class="flex-1 flex items-center gap-2 min-w-0 text-left">
-          <div class="w-16 text-center shrink-0">${badge}</div>
+          <div class="w-14 text-center shrink-0"><span class="block text-[9px] font-bold text-zinc-400">${dayLabel}</span><span class="block text-[11px] font-black text-[#FF6B00]">${time}</span></div>
           <div class="flex-1 text-center min-w-0">
             ${center}
-            <span class="block text-[10px] text-zinc-500 mt-0.5 truncate">${escapeHtml(event.league)} · ${escapeHtml(event.ch.name)}</span>
+            <span class="block text-[10px] text-zinc-500 mt-0.5 truncate">${escapeHtml(event.country)} · ${escapeHtml(event.league)}</span>
+            ${isLive ? '<span class="text-[9px] font-black text-emerald-400">EN VIVO</span>' : isFinished ? '<span class="text-[9px] font-bold text-zinc-500">Finalizado</span>' : ""}
           </div>
         </button>
-        <button type="button" onclick="toggleSportReminder(${eventIndex},this)" aria-label="Recordatorio de ${escapeHtml(event.title)}" aria-pressed="${reminded}" title="${reminded ? "Desactivar" : "Activar"} recordatorio" class="w-8 h-8 text-center ${reminded ? "text-[#ff5e00]" : "text-zinc-500"} hover:text-[#ff5e00] shrink-0"><i class="fa-regular fa-bell"></i></button>
-        <button type="button" onclick="openSportMatch(${eventIndex})" aria-label="Reproducir ${escapeHtml(event.title)}" class="w-8 h-8 rounded-full bg-[#ff5e00] text-white flex items-center justify-center shrink-0 shadow shadow-orange-950/50">
+        <button type="button" onclick="toggleSportReminder(${eventIndex},this)" aria-label="Recordatorio de ${escapeHtml(event.title)}" aria-pressed="${reminded}" title="${reminded ? "Desactivar" : "Activar"} recordatorio" class="w-8 h-8 text-center ${reminded ? "text-[#FF6B00]" : "text-zinc-500"} hover:text-[#FF6B00] shrink-0"><i class="fa-regular fa-bell"></i></button>
+        <button type="button" onclick="openSportMatch(${eventIndex})" aria-label="Reproducir ${escapeHtml(event.title)}" class="w-8 h-8 rounded-full bg-[#FF6B00] text-white flex items-center justify-center shrink-0 shadow shadow-orange-950/50">
             <svg class="w-3.5 h-3.5 ml-0.5" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
         </button>
       </div>`;
@@ -839,43 +1107,156 @@ function matchRowHtml(event, reminders) {
 
 function openSportMatch(eventIndex) {
     const found = sportsMatches[eventIndex];
-    if (found) { switchTab("vivo"); playLive(found.ch); }
+    if (!found) return;
+    const channel = channelsForSportEvent(found)[0] || found.ch;
+    if (channel) { switchTab("vivo"); playLive(channel); }
+    else openSportDetail(eventIndex);
 }
 
 function channelsForSportEvent(event) {
-    const titleKey = String(event.title).toLowerCase().replace(/\s+/g, " ").trim();
-    const matches = sportsMatches.filter(match =>
-        String(match.title).toLowerCase().replace(/\s+/g, " ").trim() === titleKey &&
-        Math.abs(match.start - event.start) < 3600000
-    );
+    const keywords = event.leaguePath?.startsWith("basketball/")
+        ? ["espn", "nba tv", "eventos", "fox sports"]
+        : event.leaguePath === "football/nfl"
+            ? ["espn", "nfl", "eventos", "fox sports"]
+            : event.leaguePath === "mma/ufc"
+                ? ["ufc", "espn", "eventos"]
+                : event.country === "Argentina"
+                    ? ["espn", "d sports", "dsports", "fox sports", "tyc", "tnt sports", "eventos"]
+                    : event.country === "Colombia"
+                        ? ["espn", "d sports", "dsports", "win sports", "eventos"]
+                        : ["espn", "d sports", "dsports", "fox sports", "tnt sports", "tyc", "win sports", "goltv", "bein", "eventos"];
     const channels = new Map();
-    channels.set(String(event.ch.stream_id), event.ch);
-    matches.forEach(match => channels.set(String(match.ch.stream_id), match.ch));
+    [...sportsAvailableChannels, ...liveChannels, ...(event.ch ? [event.ch] : [])].forEach(channel => {
+        const name = String(channel.name || "").toLowerCase();
+        if (!keywords.some(keyword => name.includes(keyword))) return;
+        channels.set(String(channel.stream_id ?? channel.id), channel);
+    });
     return [...channels.values()];
 }
 
-function openSportDetail(eventIndex) {
+function sportStatusText(event, now = Date.now()) {
+    const minutes = Math.max(0, Math.floor((event.start - now) / 60000));
+    return event.state === "in" ? "EN VIVO" : event.state === "post" ? "Finalizado"
+        : minutes >= 1440 ? `Empieza en ${Math.ceil(minutes / 1440)} días` : `Empieza en ${minutes} min`;
+}
+
+function renderSportDetail(eventIndex, standings = null) {
     const event = sportsMatches[eventIndex];
     if (!event) return;
     const channels = channelsForSportEvent(event);
     document.getElementById("modal-title").textContent = event.title;
+    const teams = [event.homeTeam, event.awayTeam];
+    const time = new Intl.DateTimeFormat("es-ES", { hour: "2-digit", minute: "2-digit" }).format(event.start);
+    const dateLabel = new Intl.DateTimeFormat("es-ES", { weekday: "long", day: "numeric", month: "long" }).format(event.start);
+    const now = Date.now();
+    const status = sportStatusText(event, now);
+    const matchup = teams[0] && teams[1] ? `
+        <div class="flex items-center justify-around gap-3">
+          <div class="min-w-0 flex-1">${event.homeLogo ? `<img src="${escapeHtml(event.homeLogo)}" alt="" class="mx-auto h-12 w-12 object-contain" onerror="this.style.display='none'">` : ""}
+            <p class="mt-2 truncate text-sm font-black text-white">${escapeHtml(teams[0])}</p></div>
+          <span class="text-xs font-bold text-zinc-500">VS</span>
+          <div class="min-w-0 flex-1">${event.awayLogo ? `<img src="${escapeHtml(event.awayLogo)}" alt="" class="mx-auto h-12 w-12 object-contain" onerror="this.style.display='none'">` : ""}
+            <p class="mt-2 truncate text-sm font-black text-white">${escapeHtml(teams[1])}</p></div>
+        </div>` : `<p class="text-lg font-black text-white">${escapeHtml(event.title)}</p>`;
+    const channelsHtml = channels.length ? channels.map((channel, channelIndex) => `
+        <button type="button" onclick="playSportChannel(${eventIndex},${channelIndex})" class="rounded-xl bg-[#FF6B00] hover:bg-[#F56A00] px-3 py-3 text-left text-xs font-black text-white flex items-center justify-between">
+          <span>▶ ${escapeHtml(channel.name)}</span>
+        </button>`).join("") : '<p class="text-xs text-zinc-500">No hay canales disponibles para esta competición.</p>';
+    const rows = standings === null ? '<p class="px-2 py-3 text-xs text-zinc-500">Cargando posiciones...</p>' : standings.length ? standings.map((row, index) => `
+        <div class="grid grid-cols-[24px_minmax(0,1fr)_36px_40px_38px] items-center gap-1 border-t border-zinc-800 px-2 py-2 text-[10px]">
+          <span class="text-zinc-500">${escapeHtml(row.rank || String(index + 1))}</span>
+          <span class="flex min-w-0 items-center gap-2 text-white">${row.logo ? `<img src="${escapeHtml(row.logo)}" alt="" class="h-5 w-5 object-contain" onerror="this.style.display='none'">` : ""}<span class="truncate">${escapeHtml(row.team)}</span></span>
+          <span class="text-center text-zinc-400">${escapeHtml(row.played)}</span>
+          <span class="text-center text-zinc-400">${escapeHtml(row.difference)}</span>
+          <span class="text-center font-bold text-white">${escapeHtml(row.points)}</span>
+        </div>`).join("") : '<p class="px-2 py-3 text-xs text-zinc-500">Tabla de posiciones no disponible.</p>';
     document.getElementById("modal-body").innerHTML = `
       <div class="space-y-4">
-        <div class="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4">
-          <p class="text-[10px] font-black uppercase tracking-widest text-[#ff5e00]">${escapeHtml(event.league)}</p>
-          <p class="mt-2 text-lg font-black text-white">${escapeHtml(event.title)}</p>
+        <div class="flex items-center gap-2 rounded-xl bg-[#FF6B00] px-3 py-2">
+          <button type="button" onclick="closeMediaModal()" aria-label="Volver" class="rounded-full p-2 text-white hover:bg-black/15"><i class="fa-solid fa-arrow-left"></i></button>
+          <p class="text-xs font-black text-white">${escapeHtml(event.country)} • ${escapeHtml(event.league)}${event.round ? ` - ${escapeHtml(event.round)}` : ""}</p>
+        </div>
+        <div class="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-4 text-center">
+          ${matchup}
+          <p class="mt-3 text-2xl font-black text-white">${time}</p>
+          <p id="sport-detail-status" class="text-xs font-black text-[#FF6B00]">${escapeHtml(status)}</p>
+          <p class="mt-1 text-[11px] capitalize text-zinc-400">${escapeHtml(dateLabel)}</p>
+          ${event.venue ? `<p class="mt-1 text-[11px] text-zinc-400">${escapeHtml(event.venue)}</p>` : ""}
         </div>
         <div>
           <h4 class="mb-2 text-xs font-black uppercase tracking-wide text-zinc-300">DÓNDE VERLO</h4>
-          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            ${channels.map((channel, channelIndex) => `
-              <button type="button" onclick="playSportChannel(${eventIndex},${channelIndex})" class="rounded-xl bg-[#ff5e00] hover:bg-orange-500 px-3 py-3 text-left text-xs font-black text-white flex items-center justify-between">
-                <span>${escapeHtml(channel.name)}</span><i class="fa-solid fa-play"></i>
-              </button>`).join("")}
+          <div class="grid grid-cols-1 gap-2">${channelsHtml}</div>
+        </div>
+        <div>
+          <h4 class="mb-2 text-xs font-black uppercase tracking-wide text-zinc-300">POSICIONES</h4>
+          <div class="overflow-hidden rounded-xl border border-zinc-800 bg-[#111]">
+            <div class="grid grid-cols-[24px_minmax(0,1fr)_36px_40px_38px] gap-1 bg-[#20170F] px-2 py-2 text-[9px] font-black text-[#FF6B00]"><span>#</span><span>Equipo</span><span class="text-center">PJ</span><span class="text-center">DG</span><span class="text-center">Pts</span></div>
+            ${rows}
           </div>
         </div>
       </div>`;
     document.getElementById("media-modal").classList.remove("hidden");
+}
+
+async function fetchSportStandings(event) {
+    if (sportsStandingsCache.has(event.leaguePath)) return sportsStandingsCache.get(event.leaguePath);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    let payload;
+    try {
+        const response = await fetch(`sports.php?league=${encodeURIComponent(event.leaguePath)}&mode=standings`, { signal: controller.signal });
+        if (!response.ok) throw new Error(`ESPN standings HTTP ${response.status}`);
+        payload = await response.json();
+    } finally {
+        clearTimeout(timeout);
+    }
+    const groups = payload.children || [];
+    const entries = [...(payload.standings?.entries || []), ...groups.flatMap(group => group.standings?.entries || [])];
+    const uniqueEntries = [...new Map(entries.map((entry, index) => [
+        entry.team?.id || entry.team?.displayName || `standing-${index}`,
+        entry
+    ])).values()];
+    const standings = uniqueEntries.map((entry, index) => {
+        const stats = entry.stats || [];
+        const stat = (...names) => {
+            const found = stats.find(item => names.some(name => name.toLowerCase() === String(item.name || item.abbreviation || "").toLowerCase()));
+            return found?.displayValue ?? (found?.value == null ? "—" : String(found.value));
+        };
+        return {
+            rank: stat("rank", "playoffSeed") === "—" ? String(index + 1) : stat("rank", "playoffSeed"),
+            team: entry.team?.displayName || entry.team?.name || "",
+            logo: entry.team?.logos?.[0]?.href || entry.team?.logo || "",
+            played: stat("gamesPlayed", "GP"),
+            difference: stat("pointDifferential", "DIFF"),
+            points: stat("points", "PTS")
+        };
+    }).filter(row => row.team);
+    sportsStandingsCache.set(event.leaguePath, standings);
+    return standings;
+}
+
+async function openSportDetail(eventIndex) {
+    const event = sportsMatches[eventIndex];
+    if (!event) return;
+    if (sportDetailTimer) clearInterval(sportDetailTimer);
+    window.activeSportDetailId = event.id;
+    renderSportDetail(eventIndex);
+    sportDetailTimer = setInterval(() => {
+        if (window.activeSportDetailId !== event.id) return;
+        const badge = document.getElementById("sport-detail-status");
+        if (badge) badge.textContent = sportStatusText(event);
+    }, 30000);
+    try {
+        const standings = await fetchSportStandings(event);
+        if (window.activeSportDetailId === event.id && !document.getElementById("media-modal").classList.contains("hidden")) {
+            renderSportDetail(eventIndex, standings);
+        }
+    } catch (error) {
+        console.warn(`ESPN standings request failed for ${event.leaguePath}`, error);
+        if (window.activeSportDetailId === event.id && !document.getElementById("media-modal").classList.contains("hidden")) {
+            renderSportDetail(eventIndex, []);
+        }
+    }
 }
 
 function playSportChannel(eventIndex, channelIndex) {
@@ -890,27 +1271,30 @@ function playSportChannel(eventIndex, channelIndex) {
 
 function renderSportsView() {
     const box = document.getElementById("sports-channels");
-    if (!sportsMatches.length) { box.innerHTML = "<p class=\"text-center text-zinc-500 text-xs py-8\">El servidor no publica horarios deportivos para los canales disponibles.</p>"; return; }
+    if (!sportsMatches.length) {
+        box.innerHTML = '<div class="flex flex-col items-center justify-center py-12 text-zinc-500"><i class="fa-regular fa-calendar text-3xl mb-3"></i><p class="text-xs">No hay partidos disponibles en los próximos 7 días</p></div>';
+        return;
+    }
     const reminders = new Set(readSportReminders());
     if (sportsSub === "ligas") {
         const groups = {};
-        sportsMatches.forEach(m => { (groups[m.league] = groups[m.league] || []).push(m); });
+        const todayEvents = sportsMatches.filter(event => eventDateKey(event.start) === selectedSportsDateKey());
+        todayEvents.forEach(m => { (groups[m.league] = groups[m.league] || []).push(m); });
+        if (!todayEvents.length) {
+            box.innerHTML = '<div class="flex flex-col items-center justify-center py-12 text-zinc-500"><i class="fa-regular fa-calendar text-3xl mb-3"></i><p class="text-xs">No hay partidos este día</p></div>';
+            return;
+        }
         box.innerHTML = Object.entries(groups).map(([lg, items], idx) => {
-            const liveCount = items.filter(item =>
-                Number.isFinite(item.end) && item.start <= Date.now() && item.end > Date.now()
-            ).length;
             return `
             <div class="py-2 border-none">
-              <div role="button" tabindex="0" onclick="document.getElementById('lg-body-${idx}').classList.toggle('hidden')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}" class="bg-[#18110c] border border-[#ff5e00]/60 rounded-2xl px-3.5 py-3 flex items-center justify-between cursor-pointer">
+              <div role="button" tabindex="0" onclick="document.getElementById('lg-body-${idx}').classList.toggle('hidden')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click()}" class="bg-[#18110c] border border-[#FF6B00]/60 rounded-2xl px-3.5 py-3 flex items-center justify-between cursor-pointer">
                 <div class="flex items-center gap-2.5 min-w-0">
-                  <span class="w-7 h-7 rounded-full bg-white text-black flex items-center justify-center text-xs shrink-0">⚽</span>
-                  <span class="font-extrabold text-xs text-white truncate">${escapeHtml(lg)}</span>
+                  ${items[0].leagueLogo ? `<img src="${escapeHtml(items[0].leagueLogo)}" alt="" class="w-7 h-7 object-contain shrink-0" onerror="this.style.display='none'">` : '<span class="w-7 h-7 rounded-full bg-zinc-800 text-[#FF6B00] flex items-center justify-center text-xs shrink-0">⚽</span>'}
+                  <span class="min-w-0"><span class="block font-extrabold text-xs text-white truncate">${escapeHtml(lg)}</span><span class="block text-[9px] text-zinc-500">${escapeHtml(items[0].country)}</span></span>
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
-                  ${liveCount > 0
-                    ? `<span class="rounded-full bg-emerald-950 px-2 py-1 text-[9px] font-black text-emerald-400">${liveCount} EN VIVO</span>`
-                    : `<span class="text-zinc-400 text-[9px] font-bold">${items.length} EVENTOS</span>`}
-                  <span class="text-[#ff5e00] text-xs">▼</span>
+                  <span class="rounded-full bg-[#FF6B00] px-2 py-1 text-[10px] font-black text-white">${items.length}</span>
+                  <span class="text-[#FF6B00] text-xs">▼</span>
                 </div>
               </div>
               <div id="lg-body-${idx}" class="divide-y divide-zinc-900 mt-1">${items.sort((a, b) => a.start - b.start).map(event => matchRowHtml(event, reminders)).join("")}</div>
@@ -921,7 +1305,7 @@ function renderSportsView() {
         const events = sportsMatches.filter(event => eventDateKey(event.start) === dayKey);
         box.innerHTML = events.length
             ? events.sort((a, b) => a.start - b.start).map(event => matchRowHtml(event, reminders)).join("")
-            : "<p class=\"text-center text-zinc-500 text-xs py-8\">No hay partidos este día</p>";
+            : '<div class="flex flex-col items-center justify-center py-12 text-zinc-500"><i class="fa-regular fa-calendar text-3xl mb-3"></i><p class="text-xs">No hay partidos este día</p></div>';
     } else {
         box.innerHTML = [...sportsMatches].sort((a, b) => a.start - b.start).map(event => matchRowHtml(event, reminders)).join("");
     }
@@ -1023,29 +1407,32 @@ function playNextSeriesEpisode(season, index) {
 }
 function toggleSeriesFullscreen() {
     const box = document.getElementById("series-player-box").firstElementChild;
-    if (!document.fullscreenElement) {
+    if (!activeFullscreenElement()) {
         (box.requestFullscreen || box.webkitRequestFullscreen)?.call(box);
-        document.getElementById("app-screen").classList.add("hidden");
-        document.querySelector("nav.fixed.bottom-0")?.classList.add("hidden");
     } else {
-        document.exitFullscreen();
-        document.getElementById("app-screen").classList.remove("hidden");
-        document.querySelector("nav.fixed.bottom-0")?.classList.remove("hidden");
+        (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
     }
+}
+function activeFullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
 }
 function closeMediaModal() {
-    if (document.fullscreenElement) document.exitFullscreen();
+    if (activeFullscreenElement()) {
+        (document.exitFullscreen || document.webkitExitFullscreen)?.call(document);
+    }
+    if (sportDetailTimer) {
+        clearInterval(sportDetailTimer);
+        sportDetailTimer = null;
+    }
+    window.activeSportDetailId = null;
     document.getElementById('modal-body').innerHTML = '';
     document.getElementById('media-modal').classList.add('hidden');
-    document.getElementById("app-screen").classList.remove("hidden");
-    document.querySelector("nav.fixed.bottom-0")?.classList.remove("hidden");
 }
-document.addEventListener("fullscreenchange", () => {
-    if (!document.fullscreenElement) {
-        document.getElementById("app-screen").classList.remove("hidden");
-        document.querySelector("nav.fixed.bottom-0")?.classList.remove("hidden");
-    }
-});
+const syncFullscreenNavigation = () => {
+    document.querySelector("nav.fixed.bottom-0")?.classList.toggle("hidden", Boolean(activeFullscreenElement()));
+};
+document.addEventListener("fullscreenchange", syncFullscreenNavigation);
+document.addEventListener("webkitfullscreenchange", syncFullscreenNavigation);
 function refreshCache() {
     apiResponseCache.clear();
     tabCache.vodCategories = null;
