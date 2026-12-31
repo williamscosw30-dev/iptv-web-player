@@ -1742,10 +1742,7 @@ fun VodHomeScreen(dns: String, user: String, pass: String, isDramaOnly: Boolean,
                 }
                 val filtered = visibleItems.filter { it.name.contains(search, ignoreCase = true) }.take(80)
 
-                AnimatedContent(
-                    targetState = Triple(isSeries, activeCat?.id, search),
-                    transitionSpec = { (fadeIn(tween(240)) + scaleIn(initialScale = 0.98f, animationSpec = tween(240))) togetherWith fadeOut(tween(160)) },
-                    label = "vod-catalog-transition",
+                Box(
                     modifier = Modifier.weight(1f).fillMaxWidth()
                 ) {
                     if (filtered.isEmpty()) {
