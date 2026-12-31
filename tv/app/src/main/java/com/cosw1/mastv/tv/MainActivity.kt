@@ -1,5 +1,7 @@
 package com.cosw1.mastv.tv
 
+import androidx.compose.animation.scaleIn
+
 import android.app.Activity
 import android.app.DownloadManager
 import android.app.PictureInPictureParams
