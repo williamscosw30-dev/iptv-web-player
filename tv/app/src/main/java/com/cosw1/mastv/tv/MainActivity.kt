@@ -306,26 +306,6 @@ fun MastvMobileApp() {
         var expandedSrv by remember { mutableStateOf(false) }
 
         if (loading) {
-            Column(
-                Modifier.fillMaxSize().background(BgDark).padding(32.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Box(Modifier.background(OrangeMain, RoundedCornerShape(18.dp)).padding(horizontal = 24.dp, vertical = 10.dp)) {
-                    Text("MASTV", fontSize = 28.sp, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic, color = Color.White)
-                }
-                Spacer(Modifier.height(28.dp))
-                LinearProgressIndicator(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = OrangeMain,
-                    trackColor = Color(0xFF292929),
-                )
-                Spacer(Modifier.height(18.dp))
-                Text(syncMessage, color = Color.White, fontWeight = FontWeight.Bold)
-            }
-            return
-        }
-
         val glowTransition = rememberInfiniteTransition(label = "tv-login-glow")
         val glowAlpha by glowTransition.animateFloat(
             initialValue = 0.16f,
@@ -497,6 +477,99 @@ fun MastvMobileApp() {
                     }
                 }
             }
+        }
+            return
+        }
+
+        Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            Box(Modifier.background(OrangeMain, RoundedCornerShape(18.dp)).padding(horizontal = 24.dp, vertical = 10.dp)) {
+                Text("MASTV", fontSize = 28.sp, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic, color = Color.White)
+            }
+            Spacer(Modifier.height(24.dp))
+            Box(Modifier.fillMaxWidth()) {
+                OutlinedButton(onClick = { expandedSrv = true }, modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(12.dp), border = BorderStroke(1.dp, OrangeMain)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text("Servidor: ${selectedServer.name}", color = Color.White, fontWeight = FontWeight.Bold)
+                        Icon(Icons.Default.ArrowDropDown, null, tint = OrangeMain)
+                    }
+                }
+                DropdownMenu(expanded = expandedSrv, onDismissRequest = { expandedSrv = false }, modifier = Modifier.background(CardDark)) {
+                    servers.forEach { srv -> DropdownMenuItem(text = { Text(srv.name, color = Color.White) }, onClick = { selectedServer = srv; prefs.edit().putString("server_url", srv.url).apply(); expandedSrv = false }) }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Cuenta") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
+            Spacer(Modifier.height(12.dp))
+            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Contraseña") }, singleLine = true, visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(), trailingIcon = { IconButton(onClick = { showPass = !showPass }) { Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility, null) } }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp))
+            errorMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Color(0xFFFF5252), fontSize = 12.sp) }
+            Spacer(Modifier.height(20.dp))
+            Button(
+                onClick = {
+                    scope.launch {
+                        loading = true; errorMsg = null
+                        try {
+                            val cleanUser = username.trim()
+                            val cleanPass = password.trim()
+                            val authUrl = Uri.parse("${selectedServer.url}/player_api.php").buildUpon()
+                                .appendQueryParameter("username", cleanUser)
+                                .appendQueryParameter("password", cleanPass)
+                                .build().toString()
+                            val res = fetchText(authUrl)
+                            val info = JSONObject(res).getJSONObject("user_info")
+                            if (info.optInt("auth") == 1) {
+                                prefs.edit()
+                                    .putString("user", cleanUser)
+                                    .putString("pass", cleanPass)
+                                    .putString("server_url", selectedServer.url)
+                                    .apply()
+                                consText = "${info.optString("active_cons", "0")}/${info.optString("max_connections", "1")}"
+                                accountType = if (info.optString("is_trial") == "1") "DEMO" else "PREMIUM"
+                                val exp = info.optLong("exp_date", 0L)
+                                if (exp > 0) {
+                                    val expiration = Date(exp * 1000)
+                                    expText = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(expiration)
+                                    expiresToday = SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(expiration) ==
+                                        SimpleDateFormat("yyyyMMdd", Locale.getDefault()).format(Date())
+                                    daysLeft = maxOf(0, ((exp * 1000 - System.currentTimeMillis()) / 86400000L)).toString()
+                                } else {
+                                    expText = "Ilimitado"
+                                    expiresToday = false
+                                }
+                                suspend fun sync(action: String) {
+                                    val url = Uri.parse("${selectedServer.url}/player_api.php").buildUpon()
+                                        .appendQueryParameter("username", cleanUser)
+                                        .appendQueryParameter("password", cleanPass)
+                                        .appendQueryParameter("action", action)
+                                        .build().toString()
+                                    drainResponse(url)
+                                }
+                                syncMessage = "Descargando categorías..."
+                                sync("get_vod_categories")
+                                sync("get_series_categories")
+                                sync("get_live_categories")
+                                syncMessage = "Descargando películas..."
+                                sync("get_vod_streams")
+                                syncMessage = "Descargando series..."
+                                sync("get_series")
+                                syncMessage = "Descargando canales en vivo..."
+                                sync("get_live_streams")
+                                loggedIn = true
+                                showAccountDialog = true
+                                launch {
+                                    try {
+                                        val m3u = fetchText("${selectedServer.url}/playlist/${username.trim()}/${password.trim()}/m3u")
+                                        val map = mutableMapOf<String, String>(); var last = ""
+                                        m3u.lineSequence().forEach { l -> val t = l.trim(); if (t.startsWith("#EXTINF")) last = t.substringAfterLast(",").trim().lowercase() else if (t.startsWith("http") && last.isNotEmpty()) { map[last] = t; last = "" } }
+                                        m3uMap = map
+                                    } catch (_: Exception) {}
+                                }
+                            } else errorMsg = "Usuario o contraseña incorrectos"
+                        } catch (e: Exception) { errorMsg = "Error: ${e.message}" }
+                        loading = false
+                    }
+                },
+                enabled = !loading && username.isNotBlank() && password.isNotBlank(), colors = ButtonDefaults.buttonColors(containerColor = OrangeMain), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().height(52.dp)
+            ) { Text("Iniciar Sesión", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = Color.White) }
         }
         return
     }
