@@ -2303,6 +2303,7 @@ Text(name, color = Color.White, fontSize = 16.sp, modifier = Modifier.weight(1f)
 if (selected) Icon(Icons.Default.Check, contentDescription = "Seleccionada", tint = OrangeMain)
 }
 }
+@Composable
 fun SettingsScreen(user: String, exp: String, days: String, cons: String, serverName: String, accountType: String, onLogout: () -> Unit) {
     val ctx = LocalContext.current
     val prefs = remember { ctx.getSharedPreferences("mastv_prefs", Context.MODE_PRIVATE) }
