@@ -144,6 +144,54 @@ class SessionApiCache {
 internal fun createLivePlayerView(context: Context): PlayerView =
     LayoutInflater.from(context).inflate(R.layout.live_player_view, null, false) as PlayerView
 
+
+private data class SavedTvUser(val serverName: String, val serverUrl: String, val username: String, val password: String, val expText: String)
+
+private fun loadSavedTvUsers(prefs: SharedPreferences): List<SavedTvUser> {
+    val raw = prefs.getString("saved_tv_users_json", null) ?: return emptyList()
+    return try {
+        val arr = JSONArray(raw)
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val u = o.optString("username")
+            val url = o.optString("serverUrl")
+            if (u.isBlank() || url.isBlank()) null
+            else SavedTvUser(o.optString("serverName", "Servidor"), url, u, o.optString("password"), o.optString("expText", ""))
+        }
+    } catch (_: Exception) { emptyList() }
+}
+
+private fun saveTvUser(prefs: SharedPreferences, user: SavedTvUser) {
+    val list = loadSavedTvUsers(prefs).filterNot { it.serverUrl == user.serverUrl && it.username == user.username }.toMutableList()
+    list.add(0, user)
+    val arr = JSONArray()
+    list.take(10).forEach {
+        arr.put(JSONObject().apply {
+            put("serverName", it.serverName)
+            put("serverUrl", it.serverUrl)
+            put("username", it.username)
+            put("password", it.password)
+            put("expText", it.expText)
+        })
+    }
+    prefs.edit().putString("saved_tv_users_json", arr.toString()).apply()
+}
+
+private fun deleteTvUser(prefs: SharedPreferences, user: SavedTvUser) {
+    val list = loadSavedTvUsers(prefs).filterNot { it.serverUrl == user.serverUrl && it.username == user.username }
+    val arr = JSONArray()
+    list.forEach {
+        arr.put(JSONObject().apply {
+            put("serverName", it.serverName)
+            put("serverUrl", it.serverUrl)
+            put("username", it.username)
+            put("password", it.password)
+            put("expText", it.expText)
+        })
+    }
+    prefs.edit().putString("saved_tv_users_json", arr.toString()).apply()
+}
+
 class MainActivity : ComponentActivity() {
     var isPipMode by mutableStateOf(false)
         private set
@@ -218,7 +266,9 @@ fun MastvMobileApp() {
     var expiresToday by remember { mutableStateOf(false) }
     var daysLeft by remember { mutableStateOf("--") }
     var consText by remember { mutableStateOf("0/1") }
-    var showAccountDialog by remember { mutableStateOf(false) }
+    var showUsersDialog by remember { mutableStateOf(false) }
+        var savedTvUsers by remember { mutableStateOf(loadSavedTvUsers(prefs)) }
+        var showAccountDialog by remember { mutableStateOf(false) }
     var accountDialogSeconds by remember { mutableIntStateOf(8) }
     var syncMessage by remember { mutableStateOf("Descargando categorías...") }
     var currentTab by remember { mutableIntStateOf(0) }
@@ -553,7 +603,93 @@ fun MastvMobileApp() {
             }
         }
     }
-    if (showAccountDialog) {
+            if (showUsersDialog) {
+            AlertDialog(
+                onDismissRequest = { showUsersDialog = false },
+                containerColor = Color(0xFF16161E),
+                title = {
+                    Column {
+                        Text("Usuarios Guardados (Multi-DNS)", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
+                        Text("Selecciona una cuenta para cambiar o agrega un nuevo usuario", color = Color.Gray, fontSize = 12.sp)
+                    }
+                },
+                text = {
+                    Column(Modifier.fillMaxWidth().heightIn(max = 320.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (savedTvUsers.isEmpty()) {
+                            Text("No hay usuarios guardados aún.", color = Color.LightGray, fontSize = 13.sp)
+                        } else {
+                            savedTvUsers.forEach { item ->
+                                val isCurrent = item.username == username && item.serverUrl == selectedServer.url
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (isCurrent) OrangeMain.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+                                        .tvControlClick(shape = RoundedCornerShape(12.dp), focusedScale = 1.02f) {
+                                            val srv = servers.firstOrNull { it.url == item.serverUrl } ?: ServerOption(item.serverName, item.serverUrl)
+                                            selectedServer = srv
+                                            username = item.username
+                                            password = item.password
+                                            prefs.edit().putString("user", item.username).putString("pass", item.password).putString("server_url", item.serverUrl).apply()
+                                            apiCache.clear()
+                                            exoPlayer.stop()
+                                            showUsersDialog = false
+                                        }
+                                        .padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(Icons.Default.Person, null, tint = OrangeMain)
+                                    Column(Modifier.weight(1f)) {
+                                        Text(item.username, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        Text("${item.serverName} · ${if (item.expText.isNotBlank()) "Vence: ${item.expText}" else item.serverUrl}", color = Color(0xFFB8BCC8), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    if (!isCurrent) {
+                                        IconButton(
+                                            onClick = {
+                                                deleteTvUser(prefs, item)
+                                                savedTvUsers = loadSavedTvUsers(prefs)
+                                            },
+                                            modifier = Modifier.tvFocusAffordance(shape = CircleShape)
+                                        ) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Eliminar", tint = Color(0xFFFF5252))
+                                        }
+                                    } else {
+                                        Text("ACTIVO", color = OrangeMain, fontWeight = FontWeight.ExtraBold, fontSize = 10.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showUsersDialog = false
+                            exoPlayer.stop()
+                            apiCache.clear()
+                            username = ""
+                            password = ""
+                            prefs.edit().remove("user").remove("pass").apply()
+                            loggedIn = false
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = OrangeMain),
+                        modifier = Modifier.tvFocusAffordance(shape = RoundedCornerShape(10.dp), focusedScale = 1.04f)
+                    ) {
+                        Text("+ Agregar otro usuario", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { showUsersDialog = false },
+                        modifier = Modifier.tvFocusAffordance(shape = RoundedCornerShape(10.dp))
+                    ) {
+                        Text("Cerrar", color = Color.LightGray)
+                    }
+                }
+            )
+        }
+if (showAccountDialog) {
         LaunchedEffect(showAccountDialog) {
             accountDialogSeconds = 8
             while (accountDialogSeconds > 0 && showAccountDialog) {
