@@ -1234,10 +1234,7 @@ fun LiveTvScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(start = 6.dp, bottom = 8.dp)
                     )
-                    AnimatedContent(
-                        targetState = Pair(activeCat?.id, search),
-                        transitionSpec = { (fadeIn(tween(220)) + slideInVertically { it / 16 }) togetherWith fadeOut(tween(150)) },
-                        label = "live-channels-transition",
+                    Box(
                         modifier = Modifier.weight(1f).fillMaxWidth()
                     ) {
                         LazyColumn(
@@ -1301,7 +1298,6 @@ fun LiveTvScreen(
                 }
             }
         }
-    }
 }
 @Composable
 private fun TvLiveChannelControls(
