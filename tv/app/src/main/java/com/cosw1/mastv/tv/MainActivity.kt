@@ -1,4 +1,5 @@
 package com.cosw1.mastv.tv
+import androidx.media3.common.PlaybackException
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.key
 import androidx.compose.foundation.focusable
@@ -289,7 +290,41 @@ fun MastvMobileApp() {
         ExoPlayer.Builder(ctx).setMediaSourceFactory(DefaultMediaSourceFactory(ds)).build().apply { playWhenReady = true }
     }
     DisposableEffect(Unit) { onDispose { exoPlayer.release() } }
-    fun playUrl(url: String) { exoPlayer.setMediaItem(MediaItem.fromUri(url)); exoPlayer.prepare(); exoPlayer.play() }
+    var currentStreamUrl by remember { mutableStateOf("") }
+    var triedFallbackFormat by remember { mutableStateOf(false) }
+
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                val u = currentStreamUrl
+                if (u.contains("/live/") && !triedFallbackFormat) {
+                    triedFallbackFormat = true
+                    val altUrl = when {
+                        u.endsWith(".m3u8", ignoreCase = true) -> u.dropLast(5) + ".ts"
+                        u.endsWith(".ts", ignoreCase = true) -> u.dropLast(3) + ".m3u8"
+                        else -> "$u.ts"
+                    }
+                    currentStreamUrl = altUrl
+                    exoPlayer.setMediaItem(MediaItem.fromUri(altUrl))
+                    exoPlayer.prepare()
+                    exoPlayer.play()
+                } else if (u.contains("/live/")) {
+                    exoPlayer.prepare()
+                    exoPlayer.play()
+                }
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose { exoPlayer.removeListener(listener) }
+    }
+
+    fun playUrl(url: String) {
+        currentStreamUrl = url
+        triedFallbackFormat = false
+        exoPlayer.setMediaItem(MediaItem.fromUri(url))
+        exoPlayer.prepare()
+        exoPlayer.play()
+    }
 
     LaunchedEffect(Unit) {
         if (username.isNotBlank() && password.isNotBlank()) {
@@ -1176,6 +1211,27 @@ fun LiveTvScreen(
     var search by remember { mutableStateOf("") }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var fullscreen by remember { mutableStateOf(false) }
+    var channelDigits by remember { mutableStateOf("") }
+    var showChannelOsd by remember { mutableStateOf(true) }
+
+    LaunchedEffect(activeCh?.id, fullscreen) {
+        if (activeCh != null) {
+            showChannelOsd = true
+            delay(4000)
+            showChannelOsd = false
+        }
+    }
+
+    LaunchedEffect(channelDigits) {
+        if (channelDigits.isNotEmpty()) {
+            delay(1500)
+            val num = channelDigits.toIntOrNull()
+            channelDigits = ""
+            if (num != null && num in 1..channels.size) {
+                playChannelAt(num - 1)
+            }
+        }
+    }
     var isPlaying by remember { mutableStateOf(player.isPlaying) }
     var controlsVisible by remember { mutableStateOf(true) }
     var lastControlInteraction by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -1301,9 +1357,19 @@ fun LiveTvScreen(
                     .onPreviewKeyEvent { ev ->
                         if (ev.type == KeyEventType.KeyDown) {
                             when (ev.key) {
-                                Key.DirectionUp, Key.ChannelUp -> { showLiveControls(); stepChannel(-1); true }
-                                Key.DirectionDown, Key.ChannelDown -> { showLiveControls(); stepChannel(1); true }
-                                Key.DirectionCenter, Key.Enter -> { showLiveControls(); false }
+                                Key.DirectionUp, Key.ChannelUp -> { showChannelOsd = true; showLiveControls(); stepChannel(-1); true }
+                                Key.DirectionDown, Key.ChannelDown -> { showChannelOsd = true; showLiveControls(); stepChannel(1); true }
+                                Key.DirectionCenter, Key.Enter -> { showChannelOsd = true; showLiveControls(); false }
+                                Key.Zero, Key.NumPad0 -> { if (channelDigits.length < 4) channelDigits += "0"; true }
+                                Key.One, Key.NumPad1 -> { if (channelDigits.length < 4) channelDigits += "1"; true }
+                                Key.Two, Key.NumPad2 -> { if (channelDigits.length < 4) channelDigits += "2"; true }
+                                Key.Three, Key.NumPad3 -> { if (channelDigits.length < 4) channelDigits += "3"; true }
+                                Key.Four, Key.NumPad4 -> { if (channelDigits.length < 4) channelDigits += "4"; true }
+                                Key.Five, Key.NumPad5 -> { if (channelDigits.length < 4) channelDigits += "5"; true }
+                                Key.Six, Key.NumPad6 -> { if (channelDigits.length < 4) channelDigits += "6"; true }
+                                Key.Seven, Key.NumPad7 -> { if (channelDigits.length < 4) channelDigits += "7"; true }
+                                Key.Eight, Key.NumPad8 -> { if (channelDigits.length < 4) channelDigits += "8"; true }
+                                Key.Nine, Key.NumPad9 -> { if (channelDigits.length < 4) channelDigits += "9"; true }
                                 else -> false
                             }
                         } else false
@@ -1322,8 +1388,21 @@ fun LiveTvScreen(
                 LivePlayerSurface(player, resizeMode, Modifier.fillMaxSize())
             }
             if (controlsVisible) {
+                if (channelDigits.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(22.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF14141C).copy(alpha = 0.94f))
+                            .border(1.5.dp, OrangeMain, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 18.dp, vertical = 10.dp)
+                    ) {
+                        Text("CH $channelDigits", color = OrangeMain, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                    }
+                }
                 val chIdx = channels.indexOfFirst { it.id == activeCh?.id }
-                Row(
+                if (showChannelOsd || controlsVisible) Row(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(18.dp)
