@@ -1,4 +1,6 @@
 package com.cosw1.mastv.tv
+import androidx.compose.ui.input.key.key
+import androidx.compose.foundation.focusable
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Person
 import android.content.SharedPreferences
@@ -1286,9 +1288,26 @@ fun LiveTvScreen(
         } catch (_: Exception) {}
     }
 
-    if (fullscreen) {
-        Box(
-            Modifier.fillMaxSize().background(Color.Black).pointerInput(fullscreen) {
+        if (fullscreen) {
+            val fsFocusRequester = remember { FocusRequester() }
+            LaunchedEffect(Unit) { try { fsFocusRequester.requestFocus() } catch (_: Exception) {} }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .focusRequester(fsFocusRequester)
+                    .focusable()
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type == KeyEventType.KeyDown) {
+                            when (ev.key) {
+                                Key.DirectionUp, Key.ChannelUp -> { showLiveControls(); stepChannel(-1); true }
+                                Key.DirectionDown, Key.ChannelDown -> { showLiveControls(); stepChannel(1); true }
+                                Key.DirectionCenter, Key.Enter -> { showLiveControls(); false }
+                                else -> false
+                            }
+                        } else false
+                    }
+                    .pointerInput(fullscreen) {
                 detectTapGestures {
                     showLiveControls()
                 }
@@ -1302,15 +1321,39 @@ fun LiveTvScreen(
                 LivePlayerSurface(player, resizeMode, Modifier.fillMaxSize())
             }
             if (controlsVisible) {
-            Text(
-                activeCh?.name ?: "MASTV EN VIVO",
-                color = Color.White,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.align(Alignment.TopStart).padding(12.dp)
-                    .background(Color.Black.copy(0.6f), RoundedCornerShape(6.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
+                val chIdx = channels.indexOfFirst { it.id == activeCh?.id }
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(18.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Brush.horizontalGradient(listOf(Color(0xFF14141C).copy(alpha = 0.94f), Color(0xFF0B0B10).copy(alpha = 0.86f))))
+                        .border(1.dp, OrangeMain.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (chIdx >= 0) {
+                        Box(Modifier.clip(RoundedCornerShape(8.dp)).background(OrangeMain).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                            Text("CH ${chIdx + 1}", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Black)
+                        }
+                    }
+                    if (!activeCh?.icon.isNullOrBlank()) {
+                        AsyncImage(
+                            model = activeCh?.icon,
+                            contentDescription = null,
+                            modifier = Modifier.size(40.dp).clip(RoundedCornerShape(10.dp)).background(Color.White).padding(3.dp),
+                            contentScale = ContentScale.Fit
+                        )
+                    }
+                    Column {
+                        Text(activeCh?.name ?: "MASTV EN VIVO", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("● EN VIVO", color = OrangeMain, fontSize = 10.sp, fontWeight = FontWeight.Black)
+                            Text(activeCat?.name ?: "Señal HD", color = Color(0xFFB8BCC8), fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
             Row(
                 Modifier.align(Alignment.TopEnd).padding(8.dp)
                     .background(Color.Black.copy(0.68f), RoundedCornerShape(10.dp)),
