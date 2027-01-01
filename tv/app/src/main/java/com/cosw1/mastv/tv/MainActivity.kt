@@ -1,4 +1,6 @@
 package com.cosw1.mastv.tv
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Person
 import android.content.SharedPreferences
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -521,89 +523,132 @@ fun MastvMobileApp() {
         return
     }
 
-    Scaffold(
-        bottomBar = {
-            if (!(currentTab == 1 && fullscreenLive)) NavigationBar(containerColor = Color(0xFF111111)) {
-                val navs = listOf("INICIO" to Icons.Default.Home, "VIVO" to Icons.Default.Tv, "PARTIDOS" to Icons.Default.EmojiEvents, "DRAMABOX" to Icons.Default.Movie, "AJUSTES" to Icons.Default.Settings)
-                navs.forEachIndexed { idx, p ->
-                    NavigationBarItem(
-                        selected = currentTab == idx,
-                        modifier = Modifier.tvFocusAffordance(),
-                        onClick = {
-                            if (idx != 1) {
-                                exoPlayer.pause()
-                                selectedLiveChannel = null
-                                fullscreenLive = false
-                            }
-                            currentTab = idx
-                        },
-                        icon = { Icon(p.second, null) },
-                        label = {
-                            Text(
-                                p.first,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = OrangeMain,
-                            selectedTextColor = OrangeMain,
-                            indicatorColor = Color.Transparent,
-                            unselectedIconColor = Color.Gray,
-                            unselectedTextColor = Color.Gray,
-                        ),
+        var syncToast by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(syncToast) {
+            if (syncToast != null) {
+                delay(2600)
+                syncToast = null
+            }
+        }
+        Box(Modifier.fillMaxSize().background(BgDark)) {
+            Row(Modifier.fillMaxSize()) {
+                if (!(currentTab == 1 && fullscreenLive)) {
+                    val navItems = listOf(
+                        Triple(0, "PELÍCULAS", Icons.Default.Movie),
+                        Triple(1, "VIVO", Icons.Default.Tv),
+                        Triple(2, "PARTIDOS", Icons.Default.EmojiEvents),
+                        Triple(3, "DRAMABOX", Icons.Default.Home),
+                        Triple(5, "ACTUALIZACIÓN", Icons.Default.Refresh),
+                        Triple(6, "USUARIOS", Icons.Default.Person),
+                        Triple(4, "AJUSTES", Icons.Default.Settings),
                     )
-                }
-            }
-        }
-    ) { pad ->
-        Box(Modifier.fillMaxSize().padding(pad).background(BgDark)) {
-            when (currentTab) {
-                0 -> VodHomeScreen(selectedServer.url, username, password, false, apiCache) { u, t -> fullscreenVideo = u to t; playUrl(u) }
-                1 -> LiveTvScreen(
-                    selectedServer.url,
-                    username,
-                    password,
-                    m3uMap,
-                    exoPlayer,
-                    apiCache,
-                    initialChannel = selectedLiveChannel,
-                    onPlay = { playUrl(it) },
-                    onFullscreenChanged = { fullscreenLive = it },
-                    onEnterPip = {
-                        try {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && exoPlayer.currentMediaItem != null) {
-                                (ctx as? Activity)?.enterPictureInPictureMode(
-                                    PictureInPictureParams.Builder()
-                                        .setAspectRatio(Rational(16, 9))
-                                        .build(),
-                                )
-                            }
-                        } catch (_: IllegalArgumentException) {
-                            fullscreenLive = false
-                        } catch (_: IllegalStateException) {
-                            fullscreenLive = false
+                    Column(
+                        modifier = Modifier
+                            .width(195.dp)
+                            .fillMaxHeight()
+                            .background(Brush.verticalGradient(listOf(Color(0xFF15151C), Color(0xFF0A0A0E))))
+                            .padding(horizontal = 12.dp, vertical = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Text("MASTV", color = OrangeMain, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic, fontSize = 22.sp)
+                            Spacer(Modifier.width(6.dp))
+                            Text("TV", color = Color.White.copy(alpha = 0.7f), fontWeight = FontWeight.Bold, fontSize = 11.sp)
                         }
-                    },
-                )
-                2 -> SportsScreen(selectedServer.url, username, password, apiCache, prefs) { channel ->
-                    selectedLiveChannel = channel
-                    currentTab = 1
-                    playUrl(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "${selectedServer.url}/live/$username/$password/${channel.id}")
+                        Spacer(Modifier.height(4.dp))
+                        navItems.forEach { (tabId, label, icon) ->
+                            val selected = currentTab == tabId
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) OrangeMain.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.04f))
+                                    .tvControlClick(shape = RoundedCornerShape(12.dp), focusedScale = 1.04f) {
+                                        if (tabId == 5) {
+                                            apiCache.clear()
+                                            syncToast = "Catálogo actualizado correctamente"
+                                            currentTab = 0
+                                        } else if (tabId == 6) {
+                                            savedTvUsers = loadSavedTvUsers(prefs)
+                                            showUsersDialog = true
+                                        } else {
+                                            if (tabId != 1) {
+                                                exoPlayer.pause()
+                                                selectedLiveChannel = null
+                                                fullscreenLive = false
+                                            }
+                                            currentTab = tabId
+                                        }
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(icon, contentDescription = label, tint = if (selected) OrangeMain else Color(0xFFB0B4C3), modifier = Modifier.size(19.dp))
+                                Text(label, color = if (selected) Color.White else Color(0xFFD0D4E0), fontSize = 11.sp, fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                    Box(Modifier.width(1.dp).fillMaxHeight().background(Color.White.copy(alpha = 0.08f)))
                 }
-                3 -> VodHomeScreen(selectedServer.url, username, password, true, apiCache) { u, t -> fullscreenVideo = u to t; playUrl(u) }
-                4 -> SettingsScreen(username, expText, daysLeft, consText, selectedServer.name, accountType) {
-                    exoPlayer.stop()
-                    apiCache.clear()
-                    prefs.edit().remove("user").remove("pass").apply()
-                    loggedIn = false
+                Box(Modifier.weight(1f).fillMaxHeight().background(BgDark)) {
+                    when (currentTab) {
+                        0 -> VodHomeScreen(selectedServer.url, username, password, false, apiCache) { u, t -> fullscreenVideo = u to t; playUrl(u) }
+                        1 -> LiveTvScreen(
+                            selectedServer.url,
+                            username,
+                            password,
+                            m3uMap,
+                            exoPlayer,
+                            apiCache,
+                            initialChannel = selectedLiveChannel,
+                            onPlay = { playUrl(it) },
+                            onFullscreenChanged = { fullscreenLive = it },
+                            onEnterPip = {
+                                try {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && exoPlayer.currentMediaItem != null) {
+                                        (ctx as? Activity)?.enterPictureInPictureMode(
+                                            PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
+                                        )
+                                    }
+                                } catch (_: IllegalArgumentException) {
+                                    fullscreenLive = false
+                                } catch (_: IllegalStateException) {
+                                    fullscreenLive = false
+                                }
+                            }
+                        )
+                        2 -> SportsScreen(selectedServer.url, username, password, apiCache, prefs) { channel ->
+                            selectedLiveChannel = channel
+                            currentTab = 1
+                            playUrl(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "${selectedServer.url}/live/$username/$password/${channel.id}")
+                        }
+                        3 -> VodHomeScreen(selectedServer.url, username, password, true, apiCache) { u, t -> fullscreenVideo = u to t; playUrl(u) }
+                        4 -> SettingsScreen(username, expText, daysLeft, consText, selectedServer.name, accountType) {
+                            exoPlayer.stop()
+                            apiCache.clear()
+                            prefs.edit().remove("user").remove("pass").apply()
+                            loggedIn = false
+                        }
+                    }
+                }
+            }
+            syncToast?.let { msg ->
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(20.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(OrangeMain)
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Text(msg, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
             }
         }
-    }
             if (showUsersDialog) {
             AlertDialog(
                 onDismissRequest = { showUsersDialog = false },
