@@ -640,7 +640,7 @@ fun MastvMobileApp() {
                         2 -> SportsScreen(selectedServer.url, username, password, apiCache, prefs) { channel ->
                             selectedLiveChannel = channel
                             currentTab = 1
-                            playUrl(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "${selectedServer.url}/live/$username/$password/${channel.id}")
+                            playUrl(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "${selectedServer.url}/live/$username/$password/${channel.id}.m3u8")
                         }
                         3 -> VodHomeScreen(selectedServer.url, username, password, true, apiCache) { u, t -> fullscreenVideo = u to t; playUrl(u) }
                         4 -> SettingsScreen(username, expText, daysLeft, consText, selectedServer.name, accountType) {
@@ -1254,7 +1254,7 @@ fun LiveTvScreen(
         if (channels.isEmpty()) return
         val channel = channels[index.coerceIn(channels.indices)]
         activeCh = channel
-        onPlay(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "$dns/live/$user/$pass/${channel.id}")
+        onPlay(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "$dns/live/$user/$pass/${channel.id}.m3u8")
     }
 
     fun stepChannel(delta: Int) {
