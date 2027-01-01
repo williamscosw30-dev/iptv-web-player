@@ -1209,6 +1209,7 @@ fun LiveTvScreen(
     m3uMap: Map<String, String>,
     player: ExoPlayer,
     apiCache: SessionApiCache,
+    prefs: SharedPreferences,
     initialChannel: StreamItem?,
     onPlay: (String) -> Unit,
     onFullscreenChanged: (Boolean) -> Unit,
@@ -1234,16 +1235,6 @@ fun LiveTvScreen(
         }
     }
 
-    LaunchedEffect(channelDigits) {
-        if (channelDigits.isNotEmpty()) {
-            delay(1500)
-            val num = channelDigits.toIntOrNull()
-            channelDigits = ""
-            if (num != null && num in 1..channels.size) {
-                playChannelAt(num - 1)
-            }
-        }
-    }
     var isPlaying by remember { mutableStateOf(player.isPlaying) }
     var controlsVisible by remember { mutableStateOf(true) }
     var lastControlInteraction by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -1323,6 +1314,17 @@ fun LiveTvScreen(
         val channel = channels[index.coerceIn(channels.indices)]
         activeCh = channel
         onPlay(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "$dns/live/$user/$pass/${channel.id}.m3u8")
+    }
+
+    LaunchedEffect(channelDigits) {
+        if (channelDigits.isNotEmpty()) {
+            delay(1500)
+            val num = channelDigits.toIntOrNull()
+            channelDigits = ""
+            if (num != null && num in 1..channels.size) {
+                playChannelAt(num - 1)
+            }
+        }
     }
 
     fun stepChannel(delta: Int) {
@@ -1824,7 +1826,7 @@ private fun BoxScope.AspectModeLabel(label: String?) {
 }
 
 @Composable
-fun VodHomeScreen(dns: String, user: String, pass: String, isDramaOnly: Boolean, apiCache: SessionApiCache, onPlayVod: (String, String) -> Unit) {
+fun VodHomeScreen(dns: String, user: String, pass: String, isDramaOnly: Boolean, apiCache: SessionApiCache, prefs: SharedPreferences, onPlayVod: (String, String) -> Unit) {
     var isSeries by remember { mutableStateOf(isDramaOnly) }
     var cats by remember { mutableStateOf<List<CategoryItem>>(emptyList()) }
     var activeCat by remember { mutableStateOf<CategoryItem?>(null) }
