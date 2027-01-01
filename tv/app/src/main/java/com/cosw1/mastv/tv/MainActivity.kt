@@ -152,6 +152,17 @@ internal fun createLivePlayerView(context: Context): PlayerView =
     LayoutInflater.from(context).inflate(R.layout.live_player_view, null, false) as PlayerView
 
 
+
+private fun loadFavIds(prefs: SharedPreferences, key: String): Set<String> =
+    prefs.getStringSet(key, emptySet())?.toSet() ?: emptySet()
+
+private fun toggleFavId(prefs: SharedPreferences, key: String, id: String): Set<String> {
+    val next = loadFavIds(prefs, key).toMutableSet()
+    if (!next.add(id)) next.remove(id)
+    prefs.edit().putStringSet(key, next).apply()
+    return next
+}
+
 private data class SavedTvUser(val serverName: String, val serverUrl: String, val username: String, val password: String, val expText: String)
 
 private fun loadSavedTvUsers(prefs: SharedPreferences): List<SavedTvUser> {
@@ -647,7 +658,7 @@ fun MastvMobileApp() {
                 }
                 Box(Modifier.weight(1f).fillMaxHeight().background(BgDark)) {
                     when (currentTab) {
-                        0 -> VodHomeScreen(selectedServer.url, username, password, false, apiCache) { u, t -> fullscreenVideo = u to t; playUrl(u) }
+                        0 -> VodHomeScreen(selectedServer.url, username, password, false, apiCache, prefs) { u, t -> fullscreenVideo = u to t; playUrl(u) }
                         1 -> LiveTvScreen(
                             selectedServer.url,
                             username,
@@ -655,6 +666,7 @@ fun MastvMobileApp() {
                             m3uMap,
                             exoPlayer,
                             apiCache,
+                            prefs,
                             initialChannel = selectedLiveChannel,
                             onPlay = { playUrl(it) },
                             onFullscreenChanged = { fullscreenLive = it },
@@ -677,7 +689,7 @@ fun MastvMobileApp() {
                             currentTab = 1
                             playUrl(m3uMap[channel.name.trim().lowercase(Locale.ROOT)] ?: "${selectedServer.url}/live/$username/$password/${channel.id}.m3u8")
                         }
-                        3 -> VodHomeScreen(selectedServer.url, username, password, true, apiCache) { u, t -> fullscreenVideo = u to t; playUrl(u) }
+                        3 -> VodHomeScreen(selectedServer.url, username, password, true, apiCache, prefs) { u, t -> fullscreenVideo = u to t; playUrl(u) }
                         4 -> SettingsScreen(username, expText, daysLeft, consText, selectedServer.name, accountType) {
                             exoPlayer.stop()
                             apiCache.clear()
@@ -1334,8 +1346,24 @@ fun LiveTvScreen(
         } catch (_: Exception) {}
     }
 
+    var favLiveIds by remember { mutableStateOf(loadFavIds(prefs, "fav_live_ids")) }
+    var allLiveChannelsCache by remember { mutableStateOf<List<StreamItem>>(emptyList()) }
+
     LaunchedEffect(activeCat) {
         val c = activeCat ?: return@LaunchedEffect
+        if (c.id == "__fav__") {
+            if (allLiveChannelsCache.isEmpty()) {
+                try {
+                    val arr = JSONArray(apiCache.fetch("$dns/player_api.php?username=$user&password=$pass&action=get_live_streams", 7000))
+                    allLiveChannelsCache = (0 until arr.length()).map {
+                        val o = arr.getJSONObject(it)
+                        StreamItem(o.optString("stream_id"), o.optString("name"), o.optString("stream_icon"), categoryId = o.optString("category_id"))
+                    }
+                } catch (_: Exception) {}
+            }
+            channels = allLiveChannelsCache.filter { it.id in favLiveIds }
+            return@LaunchedEffect
+        }
         try {
             val arr = JSONArray(apiCache.fetch("$dns/player_api.php?username=$user&password=$pass&action=get_live_streams&category_id=${c.id}", 5000))
             channels = (0 until arr.length()).map {
@@ -1499,6 +1527,23 @@ fun LiveTvScreen(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                item(key = "__fav__") {
+                    val sel = activeCat?.id == "__fav__"
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (sel) OrangeMain.copy(alpha = 0.28f) else OrangeMain.copy(alpha = 0.10f))
+                            .tvControlClick(shape = RoundedCornerShape(10.dp), focusedScale = 1.03f) {
+                                favLiveIds = loadFavIds(prefs, "fav_live_ids")
+                                activeCat = CategoryItem("__fav__", "★ MIS FAVORITOS (${favLiveIds.size})")
+                            }
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("★ MIS FAVORITOS (${favLiveIds.size})", color = if (sel) Color.White else OrangeMain, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    }
+                }
                 items(cats, key = { it.id }) { cat ->
                     val sel = cat.id == activeCat?.id
                     Row(
@@ -1688,7 +1733,25 @@ fun LiveTvScreen(
                     ) {
                         Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("PANTALLA COMPLETA", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Black)
+                        Text("PANTALLA COMPLETA", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Black)
+                    }
+                    val isChFav = activeCh?.id != null && activeCh?.id in favLiveIds
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isChFav) OrangeMain.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.10f))
+                            .tvControlClick(shape = RoundedCornerShape(12.dp), focusedScale = 1.04f) {
+                                val id = activeCh?.id ?: return@tvControlClick
+                                favLiveIds = toggleFavId(prefs, "fav_live_ids", id)
+                                if (activeCat?.id == "__fav__") {
+                                    channels = allLiveChannelsCache.filter { it.id in favLiveIds }
+                                }
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(if (isChFav) "★ GUARDADO" else "☆ FAVORITO", color = if (isChFav) OrangeMain else Color.White, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
                     }
                 }
             }
@@ -1844,6 +1907,13 @@ fun VodHomeScreen(dns: String, user: String, pass: String, isDramaOnly: Boolean,
     }
 
     var selectedDetailItem by remember { mutableStateOf<StreamItem?>(null) }
+    var favVodIds by remember { mutableStateOf(loadFavIds(prefs, if (isSeries) "fav_series_ids" else "fav_vod_ids")) }
+    var onlyFavVod by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isSeries) {
+        favVodIds = loadFavIds(prefs, if (isSeries) "fav_series_ids" else "fav_vod_ids")
+        onlyFavVod = false
+    }
     var detailPlot by remember { mutableStateOf("") }
     var detailMeta by remember { mutableStateOf("") }
     var detailBackdrop by remember { mutableStateOf("") }
@@ -1960,13 +2030,33 @@ fun VodHomeScreen(dns: String, user: String, pass: String, isDramaOnly: Boolean,
             Text("CATEGORÍAS", color = Color(0xFF8E92A4), fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 6.dp, bottom = 6.dp))
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 item {
-                    val isAll = activeCat == null
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (onlyFavVod) OrangeMain.copy(alpha = 0.28f) else OrangeMain.copy(alpha = 0.10f))
+                            .tvControlClick(shape = RoundedCornerShape(10.dp), focusedScale = 1.02f) {
+                                favVodIds = loadFavIds(prefs, if (isSeries) "fav_series_ids" else "fav_vod_ids")
+                                onlyFavVod = true
+                                categorySelectedExplicitly = false
+                                activeCat = null
+                                selectedDetailItem = null
+                            }
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("★ MIS FAVORITOS (${favVodIds.size})", color = if (onlyFavVod) Color.White else OrangeMain, fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                item {
+                    val isAll = activeCat == null && !onlyFavVod
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (isAll) OrangeMain.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.04f))
                             .tvControlClick(shape = RoundedCornerShape(10.dp), focusedScale = 1.02f) {
+                                onlyFavVod = false
                                 categorySelectedExplicitly = false
                                 activeCat = null
                                 selectedDetailItem = null
@@ -1985,6 +2075,7 @@ fun VodHomeScreen(dns: String, user: String, pass: String, isDramaOnly: Boolean,
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (sel) OrangeMain.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.04f))
                             .tvControlClick(shape = RoundedCornerShape(10.dp), focusedScale = 1.02f) {
+                                onlyFavVod = false
                                 categorySelectedExplicitly = true
                                 activeCat = cat
                                 selectedDetailItem = null
@@ -2053,20 +2144,36 @@ fun VodHomeScreen(dns: String, user: String, pass: String, isDramaOnly: Boolean,
                                 Spacer(Modifier.height(4.dp))
                                 Text(detailPlot, color = Color(0xFFE0E2EC), fontSize = 13.sp, maxLines = 5, overflow = TextOverflow.Ellipsis)
                                 Spacer(Modifier.height(16.dp))
-                                if (!isSeries) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (!isSeries) {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(OrangeMain)
+                                                .tvControlClick(shape = RoundedCornerShape(12.dp), focusedScale = 1.05f) {
+                                                    onPlayVod("$dns/movie/$user/$pass/${detail.id}.${detail.ext}", detail.name)
+                                                }
+                                                .padding(horizontal = 22.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(22.dp))
+                                            Text("REPRODUCIR PELÍCULA", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Black)
+                                        }
+                                    }
+                                    val favKey = if (isSeries) "fav_series_ids" else "fav_vod_ids"
+                                    val isItemFav = detail.id in favVodIds
                                     Row(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(12.dp))
-                                            .background(OrangeMain)
+                                            .background(if (isItemFav) OrangeMain.copy(alpha = 0.26f) else Color.White.copy(alpha = 0.10f))
                                             .tvControlClick(shape = RoundedCornerShape(12.dp), focusedScale = 1.05f) {
-                                                onPlayVod("$dns/movie/$user/$pass/${detail.id}.${detail.ext}", detail.name)
+                                                favVodIds = toggleFavId(prefs, favKey, detail.id)
                                             }
-                                            .padding(horizontal = 22.dp, vertical = 12.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(22.dp))
-                                        Text("REPRODUCIR PELÍCULA", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Black)
+                                        Text(if (isItemFav) "★ EN FAVORITOS" else "☆ AGREGAR A FAVORITOS", color = if (isItemFav) OrangeMain else Color.White, fontSize = 12.sp, fontWeight = FontWeight.ExtraBold)
                                     }
                                 }
                             }
@@ -2149,7 +2256,7 @@ fun VodHomeScreen(dns: String, user: String, pass: String, isDramaOnly: Boolean,
                     isExcludedVodCategory(item.name) ||
                         cats.firstOrNull { it.id == item.categoryId }?.name?.let(::isExcludedVodCategory) == true
                 }
-                val filtered = visibleItems.filter { it.name.contains(search, ignoreCase = true) }.take(80)
+                val filtered = (if (onlyFavVod) items.filter { it.id in favVodIds } else visibleItems).filter { it.name.contains(search, ignoreCase = true) }.take(80)
                 if (filtered.isEmpty()) {
                     Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Text("Cargando títulos o sin resultados...", color = Color.Gray, fontSize = 14.sp)
